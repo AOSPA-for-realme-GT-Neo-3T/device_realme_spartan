@@ -95,6 +95,10 @@ struct ExternalCameraConfig {
     // Indication that the device connected supports depth output
     bool depthEnabled;
 
+    // Logical rear SAT camera (switches OV64B main and HI846 ultrawide).
+    bool isLogicalRear = false;
+    float minZoom = 1.0f;
+
     struct FpsLimitation {
         Size size;
         double fpsUpperBound;
@@ -228,6 +232,15 @@ struct AfResult {
 struct AeResult {
     uint8_t state = ANDROID_CONTROL_AE_STATE_SEARCHING;
     uint8_t flashState = ANDROID_FLASH_STATE_UNAVAILABLE;
+    uint8_t lock = ANDROID_CONTROL_AE_LOCK_OFF;
+    int64_t exposureNs = 0;
+    int32_t sensitivity = 0;
+    int64_t frameDurationNs = 0;
+    int64_t rollingShutterSkewNs = 0;
+    int32_t blackLevel = 64;
+    float zoomRatio = 1.0f;
+    bool fromZoomRatio = false;
+    std::string activePhysicalId;
 };
 
 struct HalRequest {
@@ -237,6 +250,8 @@ struct HalRequest {
     common::V1_0::helper::CameraMetadata setting;
     std::shared_ptr<Frame> frameIn;
     nsecs_t shutterTs;
+    bool isLogicalRear = false;
+    int activeSensor = 0;
     std::vector<HalStreamBuffer> buffers;
 };
 
@@ -279,7 +294,8 @@ void freeReleaseFences(std::vector<CaptureResult>&);
 // Digital zoom of a request: CONTROL_ZOOM_RATIO when set above 1 (*fromRatio = true),
 // else the legacy SCALER_CROP_REGION relative to the active array; clamped to [1, maxZoom].
 float requestZoom(const common::V1_0::helper::CameraMetadata& md,
-                  const camera_metadata_ro_entry& activeArraySize, float maxZoom, bool* fromRatio);
+                  const camera_metadata_ro_entry& activeArraySize, float maxZoom, bool* fromRatio,
+                  float minZoom = 1.0f);
 
 status_t fillCaptureResultCommon(common::V1_0::helper::CameraMetadata& md, nsecs_t timestamp,
                                  camera_metadata_ro_entry& activeArraySize, const AeResult& ae,

@@ -1,3 +1,4 @@
+#include <unordered_map>
 // SPDX-License-Identifier: Apache-2.0
 #define LOG_TAG "SpartanCameraProvider"
 #include "ExternalCameraProvider.h"
@@ -180,8 +181,9 @@ static int checkMetadata() {
             if (find_camera_metadata_ro_entry(raw,ANDROID_FLASH_INFO_AVAILABLE,&fe) || fe.count!=1
                 || (fe.data.u8[0]==ANDROID_FLASH_INFO_AVAILABLE_TRUE)!=flash) return 30;
             if (find_camera_metadata_ro_entry(raw,ANDROID_CONTROL_AE_AVAILABLE_MODES,&fe)
-                || fe.count!=(flash ? 3u : 1u) || fe.data.u8[0]!=ANDROID_CONTROL_AE_MODE_ON
-                || (flash && fe.data.u8[2]!=ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH)) return 31;
+                || fe.count!=(flash ? 4u : 2u) || fe.data.u8[0]!=ANDROID_CONTROL_AE_MODE_OFF
+                || fe.data.u8[1]!=ANDROID_CONTROL_AE_MODE_ON
+                || (flash && fe.data.u8[3]!=ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH)) return 31;
             const bool strength=!find_camera_metadata_ro_entry(raw,
                     ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL,&fe);
             if (strength!=flash || (flash && fe.data.i32[0]!=camss::TorchHub::kLevels)) return 32;
@@ -193,6 +195,11 @@ static int checkMetadata() {
             ::android::hardware::camera::device::implementation::AeResult aer;
             aer.state=settled ? ANDROID_CONTROL_AE_STATE_CONVERGED : ANDROID_CONTROL_AE_STATE_SEARCHING;
             aer.flashState=ANDROID_FLASH_STATE_READY;
+            aer.exposureNs=10000000;
+            aer.sensitivity=200;
+            aer.frameDurationNs=33333333;
+            aer.rollingShutterSkewNs=15000000;
+            aer.blackLevel=m.black;
             ::android::hardware::camera::device::implementation::AfResult afr;
             afr.state=settled ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
                               : ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
@@ -207,11 +214,21 @@ static int checkMetadata() {
             auto distance=result.find(ANDROID_LENS_FOCUS_DISTANCE);
             auto flashState=result.find(ANDROID_FLASH_STATE);
             if (flashState.count!=1 || flashState.data.u8[0]!=ANDROID_FLASH_STATE_READY) return 33;
+            auto expR=result.find(ANDROID_SENSOR_EXPOSURE_TIME);
+            auto isoR=result.find(ANDROID_SENSOR_SENSITIVITY);
+            auto durR=result.find(ANDROID_SENSOR_FRAME_DURATION);
+            auto blR=result.find(ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL);
+            auto wlR=result.find(ANDROID_SENSOR_DYNAMIC_WHITE_LEVEL);
             if (af.count!=1 || af.data.u8[0]!=afr.state ||
                 lensState.count!=1 || lensState.data.u8[0]!=afr.lensState ||
                 distance.count!=1 || distance.data.f[0]!=2.5f ||
                 ae.count!=1 || ae.data.u8[0]!=(settled ? ANDROID_CONTROL_AE_STATE_CONVERGED :
-                                                         ANDROID_CONTROL_AE_STATE_SEARCHING)) return 20;
+                                                         ANDROID_CONTROL_AE_STATE_SEARCHING) ||
+                expR.count!=1 || expR.data.i64[0]!=10000000 ||
+                isoR.count!=1 || isoR.data.i32[0]!=200 ||
+                durR.count!=1 || durR.data.i64[0]!=33333333 ||
+                blR.count!=4 || blR.data.f[0]!=static_cast<float>(m.black) ||
+                wlR.count!=1 || wlR.data.i32[0]!=1023) return 20;
         }
         printf("PASS %s%s, AF, lens and exposure result metadata\n",m.sensor,
                lensAf ? "AF modes off/auto/video/picture, 1 AF region" : "fixed focus");
@@ -257,6 +274,99 @@ static int checkMetadata() {
         jpeg.width=jw;
         jpeg.height=jh;
         if (!dev->isStreamCombinationSupported(config,&ok).isOk() || !ok) return 25;
+        // Verify RAW16 + MANUAL_SENSOR characteristics and stream combos.
+        {
+            camera_metadata_ro_entry re{};
+            if (find_camera_metadata_ro_entry(raw,ANDROID_REQUEST_AVAILABLE_CAPABILITIES,&re)) return 80;
+            bool hasRaw=false, hasManual=false, hasBc=false;
+            for (size_t i=0; i<re.count; ++i) {
+                hasBc |= re.data.u8[i]==ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE;
+                hasRaw |= re.data.u8[i]==ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW;
+                hasManual |= re.data.u8[i]==ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR;
+            }
+            if (!hasBc || !hasRaw || !hasManual) return 81;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,&re)
+                || re.count!=3 || re.data.i32[0]!=1 || re.data.i32[1]!=2 || re.data.i32[2]!=1) return 82;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT,&re)
+                || re.count!=1) return 83;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_INFO_WHITE_LEVEL,&re)
+                || re.count!=1 || re.data.i32[0]!=1023) return 84;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_BLACK_LEVEL_PATTERN,&re)
+                || re.count!=4 || re.data.i32[0]!=m.black) return 85;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE,&re)
+                || re.count!=2 || re.data.i64[0]<=0 || re.data.i64[1]<=re.data.i64[0]) return 86;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,&re)
+                || re.count!=2 || re.data.i32[0]!=100 || re.data.i32[1]<=100) return 87;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_CONTROL_AE_LOCK_AVAILABLE,&re)
+                || re.count!=1 || re.data.u8[0]!=ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE) return 88;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_COLOR_TRANSFORM1,&re)
+                || re.count!=9) return 89;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SENSOR_FORWARD_MATRIX1,&re)
+                || re.count!=9) return 90;
+            if (find_camera_metadata_ro_entry(raw,ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,&re)
+                || re.count%4) return 91;
+            bool foundRawCfg=false;
+            for (size_t i=0; i<re.count; i+=4) {
+                if (re.data.i32[i]==HAL_PIXEL_FORMAT_RAW16
+                    && re.data.i32[i+1]==static_cast<int>(m.width)
+                    && re.data.i32[i+2]==static_cast<int>(m.height)) foundRawCfg=true;
+            }
+            if (!foundRawCfg) return 92;
+            device::StreamConfiguration rawCfg{};
+            rawCfg.streams.resize(3);
+            rawCfg.streams[0]=preview;
+            rawCfg.streams[1]=jpeg;
+            rawCfg.streams[2].id=2;
+            rawCfg.streams[2].width=m.width;
+            rawCfg.streams[2].height=m.height;
+            rawCfg.streams[2].streamType=device::StreamType::OUTPUT;
+            rawCfg.streams[2].format=graphics::PixelFormat::RAW16;
+            rawCfg.streams[2].dataSpace=graphics::Dataspace::ARBITRARY;
+            if (!dev->isStreamCombinationSupported(rawCfg,&ok).isOk() || !ok) return 93;
+            rawCfg.streams[2].dataSpace=graphics::Dataspace::UNKNOWN;
+            if (!dev->isStreamCombinationSupported(rawCfg,&ok).isOk() || !ok) return 94;
+            rawCfg.streams[2].width=m.width/2;
+            if (!dev->isStreamCombinationSupported(rawCfg,&ok).isOk() || ok) return 95;
+            // Two RAW16 streams must be rejected.
+            rawCfg.streams[2].width=m.width;
+            rawCfg.streams.push_back(rawCfg.streams[2]);
+            rawCfg.streams[3].id=3;
+            if (!dev->isStreamCombinationSupported(rawCfg,&ok).isOk() || ok) return 96;
+            // Test raw10_unpack_raw16 bit accuracy + padded stride + bounds check.
+            const size_t padStrideBytes = (m.width * 2 + 128);
+            std::vector<uint8_t> rawIn(m.height * m.stride, 0);
+            for (unsigned yy=0; yy<2; ++yy) {
+                uint8_t* row = rawIn.data() + yy * m.stride;
+                const unsigned vals[4] = {1023u, 513u, 64u, 255u};
+                row[0] = static_cast<uint8_t>(vals[0] >> 2);
+                row[1] = static_cast<uint8_t>(vals[1] >> 2);
+                row[2] = static_cast<uint8_t>(vals[2] >> 2);
+                row[3] = static_cast<uint8_t>(vals[3] >> 2);
+                row[4] = static_cast<uint8_t>((vals[0]&3u) | ((vals[1]&3u)<<2)
+                                            | ((vals[2]&3u)<<4) | ((vals[3]&3u)<<6));
+            }
+            std::vector<uint8_t> rawOut(m.height * padStrideBytes, 0xaa);
+            const size_t padTail = m.stride - (m.width / 4 * 5);
+            if (raw10_unpack_raw16(rawIn.data(), rawIn.size() - padTail - 1, m.stride, m.width, m.height,
+                                   reinterpret_cast<uint16_t*>(rawOut.data()), rawOut.size(),
+                                   padStrideBytes)) return 97;
+            if (!raw10_unpack_raw16(rawIn.data(), rawIn.size(), m.stride, m.width, m.height,
+                                    reinterpret_cast<uint16_t*>(rawOut.data()), rawOut.size(),
+                                    padStrideBytes)) return 98;
+            const auto* p0 = reinterpret_cast<const uint16_t*>(rawOut.data());
+            const auto* p1 = reinterpret_cast<const uint16_t*>(rawOut.data() + padStrideBytes);
+            if (p0[0]!=1023 || p0[1]!=513 || p0[2]!=64 || p0[3]!=255 ||
+                p1[0]!=1023 || p1[1]!=513 || p1[2]!=64 || p1[3]!=255 ||
+                rawOut[m.width*2]!=0xaa) return 99;
+            // Verify ISO <-> gain round-trip bounds for this sensor.
+            const auto tm = camss::OmniExposure::timingForSensor(id);
+            const int32_t maxIso = camss::OmniExposure::gainCodeToIso(id, tm.drvMaxGain);
+            if (camss::OmniExposure::isoToGainCode(id, 100) != tm.drvMinGain ||
+                camss::OmniExposure::isoToGainCode(id, maxIso) != tm.drvMaxGain) return 100;
+            printf("PASS %sRAW16 (%ux%u), MANUAL_SENSOR (ISO 100..%d, exp %.2f..%.2f ms), DNG metadata, unpack\n",
+                   m.sensor, m.width, m.height, maxIso,
+                   tm.minLines * tm.lineNs / 1e6, tm.maxLines * tm.lineNs / 1e6);
+        }
         preview.width=m.width;
         preview.height=m.height;
         if (!dev->isStreamCombinationSupported(config,&ok).isOk() || ok) return 26;
@@ -271,9 +381,12 @@ static int checkMetadata() {
 
 ExternalCameraProvider::ExternalCameraProvider()
     : cfg{ExternalCameraConfig::loadFromCfg(), ExternalCameraConfig::loadFromCfg(),
-          ExternalCameraConfig::loadFromCfg(), ExternalCameraConfig::loadFromCfg()} {
+          ExternalCameraConfig::loadFromCfg(), ExternalCameraConfig::loadFromCfg(),
+          ExternalCameraConfig::loadFromCfg()} {
     // A provider that died with the LED on must not leave it on.
     if (camss::FlashLed::instance().available()) camss::FlashLed::instance().set(0);
+    std::unordered_map<std::string, std::shared_ptr<ExternalCameraDevice>> rearPhys;
+    std::string mainVideo;
     registerCameras([&](int sensor, int publicId) {
         camss::Graph graph;
         if (!graph.discover(sensor)) {
@@ -289,11 +402,33 @@ ExternalCameraProvider::ExternalCameraProvider()
         }
         std::string name="device@"+ExternalCameraDevice::kDeviceVersion+"/internal/"+std::to_string(publicId);
         if (!devices.emplace(name,dev).second) return false;
-        if (sensor!=FRONT && camss::FlashLed::instance().available())
-            camss::TorchHub::instance().addCamera(publicId);
+        if (sensor!=FRONT) {
+            rearPhys.emplace(std::to_string(publicId), dev);
+            if (sensor==MAIN) mainVideo = graph.video;
+            if (camss::FlashLed::instance().available())
+                camss::TorchHub::instance().addCamera(publicId);
+        }
         ALOGI("Registered %s for %s on %s",name.c_str(),camss::mode(sensor).sensor,graph.video.c_str());
         return true;
     });
+    if (rearPhys.count("0") && rearPhys.count("2") && !mainVideo.empty()) {
+        auto& c = cfg[4];
+        configure(c, MAIN);
+        c.isLogicalRear = true;
+        c.minZoom = 0.6f;
+        auto dev = ndk::SharedRefBase::make<ExternalCameraDevice>(mainVideo, c, 4);
+        if (!dev->isInitFailed()) {
+            dev->setPhysicalDevices(rearPhys);
+            std::string name = "device@" + ExternalCameraDevice::kDeviceVersion + "/internal/4";
+            if (devices.emplace(name, dev).second) {
+                if (camss::FlashLed::instance().available())
+                    camss::TorchHub::instance().addCamera(4);
+                ALOGI("Registered logical rear SAT %s (0=main, 2=uw, zoom 0.6..8.0)", name.c_str());
+            }
+        } else {
+            ALOGE("Logical rear SAT camera 4 metadata initialization failed");
+        }
+    }
 }
 ndk::ScopedAStatus ExternalCameraProvider::setCallback(const std::shared_ptr<ICameraProviderCallback>& cb) {
     if (!cb) return fromStatus(Status::ILLEGAL_ARGUMENT);

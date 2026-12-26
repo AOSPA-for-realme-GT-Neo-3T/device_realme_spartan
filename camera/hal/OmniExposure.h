@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstddef>
 
@@ -11,6 +12,62 @@ class OmniExposure {
     struct Limits {
         int maxLines, minGain, maxGain, startLines, startGain, gainStep;
     };
+    struct SensorTiming {
+        int64_t lineNs;
+        int32_t defaultVts, vtsMargin;
+        int32_t minLines, maxLines;
+        int32_t drvMinGain, drvMaxGain, gainStep;
+        int32_t startLines, startGain;
+    };
+    static constexpr SensorTiming timingForSensor(int id) {
+        switch (id) {
+        case 0: return SensorTiming{13194, 2526, 6, 6, 2524, 0, 240, 8, 2524, 0};     // hi846 UW (3800/288M)
+        case 1: return SensorTiming{7843, 2124, 10, 4, 2114, 0, 960, 1, 1000, 0};     // imx471 front (2560/326.4M)
+        case 2: return SensorTiming{9500, 4102, 38, 4, 4064, 256, 3840, 1, 4064, 512}; // ov64b main
+        case 3: return SensorTiming{27000, 1222, 22, 4, 1200, 16, 240, 1, 538, 16};   // ov02b10 macro
+        default: return SensorTiming{9500, 3508, 38, 4, 1200, 16, 240, 1, 538, 16};
+        }
+    }
+    static double gainXForSensor(int id, int code) {
+        switch (id) {
+        case 0: return 1.0 + code / 16.0;
+        case 1: return 1024.0 / std::max(1, 1024 - code);
+        case 2: return code / 256.0;
+        case 3: return code / 16.0;
+        default: return 1.0;
+        }
+    }
+    static int32_t gainCodeToIso(int id, int code) {
+        return std::max<int32_t>(100, static_cast<int32_t>(std::lround(100.0 * gainXForSensor(id, code))));
+    }
+    static int isoToGainCode(int id, int32_t iso) {
+        const SensorTiming t = timingForSensor(id);
+        const double g = std::max(1.0, static_cast<double>(iso) / 100.0);
+        int code = t.drvMinGain;
+        switch (id) {
+        case 0: code = static_cast<int>(((g - 1.0) * 16.0) + 4.0) / 8 * 8; break;
+        case 1: code = static_cast<int>(std::lround(1024.0 - 1024.0 / g)); break;
+        case 2: code = static_cast<int>(std::lround(g * 256.0)); break;
+        case 3: code = static_cast<int>(std::lround(g * 16.0)); break;
+        default: break;
+        }
+        return std::clamp(code, t.drvMinGain, t.drvMaxGain);
+    }
+    static int exposureNsToLines(int id, int64_t ns) {
+        const SensorTiming t = timingForSensor(id);
+        if (t.lineNs <= 0) return t.startLines;
+        const int64_t v = (ns + t.lineNs / 2) / t.lineNs;
+        return static_cast<int>(std::clamp<int64_t>(v, t.minLines, t.maxLines));
+    }
+    static int64_t linesToExposureNs(int id, int lines) {
+        const SensorTiming t = timingForSensor(id);
+        return static_cast<int64_t>(std::max(lines, t.minLines)) * t.lineNs;
+    }
+    static int64_t frameDurationNs(int id, int lines) {
+        const SensorTiming t = timingForSensor(id);
+        const int64_t vts = std::max<int64_t>(t.defaultVts, static_cast<int64_t>(lines) + t.vtsMargin);
+        return vts * t.lineNs;
+    }
     enum class State { Disabled, Searching, Stable, Failed };
     enum class Control { Lines, Gain };
 
@@ -43,6 +100,13 @@ class OmniExposure {
     }
     State state() const { return current; }
     int exposureLines() const { return lines; }
+    int analogGainCode() const { return gainCode; }
+    void setManual(int newLines, int newGain) {
+        lines = newLines;
+        gainCode = newGain;
+        stable = 0;
+        skip = 2;
+    }
     // Exposure the scene needs to reach the target, in units of the longest
     // exposure at 1x gain, from the last metered frame; -1 before one.
     // Above ~4 the scene is dark enough for auto flash.
@@ -153,15 +217,7 @@ class OmniExposure {
 
   private:
     // Analogue gain of a code, as a multiple of 1x.
-    double gainX(int code) const {
-        switch (sensorId) {
-        case 0: return 1.0 + code / 16.0;                     // hi846
-        case 1: return 1024.0 / std::max(1, 1024 - code);     // imx471
-        case 2: return code / 256.0;                          // ov64b
-        case 3: return code / 16.0;                           // ov02b10
-        default: return 1.0;
-        }
-    }
+    double gainX(int code) const { return gainXForSensor(sensorId, code); }
     double needValue = -1.0;
     Limits bounds{};
     int lines = 0, gainCode = 0, sensorId = -1;

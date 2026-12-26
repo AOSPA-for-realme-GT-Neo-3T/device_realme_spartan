@@ -770,11 +770,12 @@ void freeReleaseFences(std::vector<CaptureResult>& results) {
     } while (0)
 
 float requestZoom(const CameraMetadata& md, const camera_metadata_ro_entry& activeArraySize,
-                  float maxZoom, bool* fromRatio) {
+                  float maxZoom, bool* fromRatio, float minZoom) {
+    const float lo = (minZoom > 0.0f && minZoom <= 1.0f) ? minZoom : 1.0f;
     float zoom = 1.0f;
     *fromRatio = false;
     camera_metadata_ro_entry ratio = md.find(ANDROID_CONTROL_ZOOM_RATIO);
-    if (ratio.count == 1 && ratio.data.f[0] > 1.0f) {
+    if (ratio.count == 1 && ratio.data.f[0] > 0.0f) {
         zoom = ratio.data.f[0];
         *fromRatio = true;
     } else if (activeArraySize.count >= 4) {
@@ -784,8 +785,8 @@ float requestZoom(const CameraMetadata& md, const camera_metadata_ro_entry& acti
                             static_cast<float>(activeArraySize.data.i32[3]) / crop.data.i32[3]);
         }
     }
-    if (!(zoom >= 1.0f)) zoom = 1.0f;  // also catches NaN
-    return std::min(zoom, std::max(maxZoom, 1.0f));
+    if (!(zoom > 0.0f)) zoom = 1.0f;  // also catches NaN
+    return std::clamp(zoom, lo, std::max(maxZoom, 1.0f));
 }
 
 status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
@@ -803,8 +804,7 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
     UPDATE(md, ANDROID_LENS_FOCUS_DISTANCE, &af.focusDistance, 1);
     UPDATE(md, ANDROID_CONTROL_AE_STATE, &ae.state, 1);
 
-    const uint8_t ae_lock = ANDROID_CONTROL_AE_LOCK_OFF;
-    UPDATE(md, ANDROID_CONTROL_AE_LOCK, &ae_lock, 1);
+    UPDATE(md, ANDROID_CONTROL_AE_LOCK, &ae.lock, 1);
 
     // Set AWB state to converged to indicate the frame should be good to use.
     const uint8_t awbState = ANDROID_CONTROL_AWB_STATE_CONVERGED;
@@ -822,7 +822,7 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
     // android.scaler: with CONTROL_ZOOM_RATIO the crop region stays the full array (it is
     // relative to the zoomed field of view); a legacy crop region reports the centred crop used.
     bool fromRatio = false;
-    const float zoom = requestZoom(md, activeArraySize, 16.0f, &fromRatio);
+    const float zoom = requestZoom(md, activeArraySize, 16.0f, &fromRatio, ae.zoomRatio > 0.0f && ae.zoomRatio < 1.0f ? ae.zoomRatio : 1.0f);
     int32_t cropW = activeArraySize.data.i32[2], cropH = activeArraySize.data.i32[3];
     if (!fromRatio && zoom > 1.0f) {
         cropW = static_cast<int32_t>(cropW / zoom) & ~1;
@@ -837,9 +837,29 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
     UPDATE(md, ANDROID_SCALER_CROP_REGION, crop_region, ARRAY_SIZE(crop_region));
     const float zoomRatio = fromRatio ? zoom : 1.0f;
     UPDATE(md, ANDROID_CONTROL_ZOOM_RATIO, &zoomRatio, 1);
+    if (!ae.activePhysicalId.empty()) {
+        const uint8_t* pid = reinterpret_cast<const uint8_t*>(ae.activePhysicalId.c_str());
+        UPDATE(md, ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID, pid,
+               ae.activePhysicalId.size() + 1);
+    }
 
     // android.sensor
     UPDATE(md, ANDROID_SENSOR_TIMESTAMP, &timestamp, 1);
+    if (ae.exposureNs > 0) {
+        UPDATE(md, ANDROID_SENSOR_EXPOSURE_TIME, &ae.exposureNs, 1);
+        UPDATE(md, ANDROID_SENSOR_SENSITIVITY, &ae.sensitivity, 1);
+        UPDATE(md, ANDROID_SENSOR_FRAME_DURATION, &ae.frameDurationNs, 1);
+        UPDATE(md, ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, &ae.rollingShutterSkewNs, 1);
+        const float bl = static_cast<float>(ae.blackLevel);
+        const float dynBlack[] = {bl, bl, bl, bl};
+        UPDATE(md, ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL, dynBlack, ARRAY_SIZE(dynBlack));
+        const int32_t dynWhite = 1023;
+        UPDATE(md, ANDROID_SENSOR_DYNAMIC_WHITE_LEVEL, &dynWhite, 1);
+        const camera_metadata_rational_t neutral[] = {{1, 1}, {1, 1}, {1, 1}};
+        UPDATE(md, ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral, ARRAY_SIZE(neutral));
+        const float greenSplit = 0.0f;
+        UPDATE(md, ANDROID_SENSOR_GREEN_SPLIT, &greenSplit, 1);
+    }
 
     // android.statistics
     const uint8_t lensShadingMapMode = ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF;

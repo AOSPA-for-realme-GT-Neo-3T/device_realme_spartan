@@ -69,7 +69,7 @@ class ExternalCameraProvider : public BnCameraProvider {
             bool* _aidl_return) override;
 
   private:
-    std::array<ExternalCameraConfig,4> cfg;
+    std::array<ExternalCameraConfig,5> cfg;
     std::map<std::string,std::shared_ptr<ICameraDevice>> devices;
     Mutex lock;
     std::shared_ptr<ICameraProviderCallback> callback;

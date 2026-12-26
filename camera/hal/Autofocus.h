@@ -107,6 +107,11 @@ class Autofocus {
     bool searching() const { return phase != Phase::Idle; }
     bool hasLens() const { return lens; }
     int code() const { return lensCode; }
+    void setLensCode(int c, int64_t nowNs) {
+        if (!lens) return;
+        lensCode = std::clamp(c, 0, kMaxCode);
+        moveNs = nowNs;
+    }
     // True once per finished search; last() then describes it.
     bool takeFinished() {
         const bool f = finished;

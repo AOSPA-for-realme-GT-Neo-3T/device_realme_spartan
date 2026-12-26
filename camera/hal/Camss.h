@@ -30,7 +30,7 @@ inline Optics optics(int id) {
     case 1: return {3.33f, 2.45f, 4.656f, 3.496f, 4.0f};  // IMX471 front, 4656x3496 at 1.0 um
     case 2: return {4.71f, 1.79f, 6.474f, 4.855f, 8.0f};  // OV64B main, 9248x6936 at 0.7 um
     case 3: return {1.81f, 2.40f, 2.800f, 2.100f, 4.0f};  // OV02B10 macro, 1600x1200 at 1.75 um
-    default: return {1.35f, 2.20f, 3.656f, 2.742f, 4.0f};  // HI846 ultra wide (119 deg diagonal), 3264x2448 at 1.12 um
+    default: return {1.35f, 2.25f, 3.656f, 2.742f, 4.0f};  // HI846 ultra wide (119 deg diagonal), 3264x2448 at 1.12 um
     }
 }
 // Largest JPEG: the full sensor mode, trimmed to exact 4:3 when it is a few
@@ -59,6 +59,15 @@ struct AfReport {
     uint8_t state = 0, lensState = 0;
     float diopters = 0.0f;
 };
+// Manual / lock controls for one request (applied on the request thread).
+struct SensorControl {
+    bool manualExposure = false;
+    int64_t exposureNs = 0;   // <= 0 keeps current exposure
+    int32_t sensitivity = 0;  // <= 0 keeps current ISO
+    bool aeLocked = false;
+    bool manualFocus = false;
+    float focusDiopters = -1.0f;  // < 0 keeps current lens position
+};
 // ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE of the camera with a lens.
 constexpr float kMinFocusDiopters = 10.0f;
 // Only the main camera (OV64B, internal id 2) has a lens actuator (AK7375C).
@@ -78,19 +87,45 @@ class Route {
     // Request thread, in request order: applies the request's AF controls,
     // runs AE and AF on its RAW frame (null: no usable frame, e.g. muted) and
     // returns the AF result for that request.
-    AfReport process(const AfControl& ctl, const uint8_t* data, size_t len, int64_t frameNs);
+    AfReport process(const AfControl& ctl, const uint8_t* data, size_t len, int64_t frameNs,
+                     const SensorControl& sensorCtl = {});
     // For the flash: the exposure the scene needs (OmniExposure::need) and
-    // the current exposure time (9.5 us lines, as settleNs()).
+    // the current exposure time (per-sensor line time).
     double exposureNeed() const { return exposure.need(); }
     int64_t exposureNs() const {
-        return std::min<int64_t>(45000000, int64_t{exposure.exposureLines()} * 9500);
+        return std::min<int64_t>(45000000, appliedExposureNs());
+    }
+    int64_t appliedExposureNs() const {
+        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int lines = exposure.exposureLines() > 0
+                                  ? exposure.exposureLines()
+                                  : OmniExposure::timingForSensor(id).startLines;
+        return OmniExposure::linesToExposureNs(id, lines);
+    }
+    int32_t appliedSensitivity() const {
+        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int gain = exposure.exposureLines() > 0
+                                 ? exposure.analogGainCode()
+                                 : OmniExposure::timingForSensor(id).startGain;
+        return OmniExposure::gainCodeToIso(id, gain);
+    }
+    int64_t appliedFrameDurationNs() const {
+        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int lines = exposure.exposureLines() > 0
+                                  ? exposure.exposureLines()
+                                  : OmniExposure::timingForSensor(id).startLines;
+        return OmniExposure::frameDurationNs(id, lines);
+    }
+    int64_t rollingShutterSkewNs() const {
+        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        return static_cast<int64_t>(mode(id).height) * OmniExposure::timingForSensor(id).lineNs;
     }
   private:
     void meter(const uint8_t* data, size_t len);
     int64_t settleNs(const Mode& m) const;
     int openLensSubdev();
     int fd = -1;
-    int sensor = -1, sensorId = -1;
+    int sensor = -1, sensorId = -1, activeSensorId = 0;
     int lens = -1;
     OmniExposure exposure;
     bool gainChanged = false, linesChanged = false;
@@ -128,6 +163,7 @@ class Preview {
                 void *y, size_t yStride, void *cb, void *cr, size_t cStride, int dmabuf = -1);
     // false: the CPU path only (the self-test's reference).
     void useGpu(bool on) { gpu = on; }
+    void resetCurve() { frame = 0; }
     // Full-resolution I420 (width x height of the sensor mode) for still
     // captures, using the tone curve kept up to date by convert().
     int convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsigned width,

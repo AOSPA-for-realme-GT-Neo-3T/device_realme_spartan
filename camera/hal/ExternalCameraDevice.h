@@ -66,6 +66,7 @@ class ExternalCameraDevice : public BnCameraDevice {
 
     // Caller must use this method to check if CameraDevice ctor failed
     bool isInitFailed();
+    void setPhysicalDevices(std::unordered_map<std::string, std::shared_ptr<ExternalCameraDevice>> devs);
 
     // Device version to be used by the external camera provider.
     // Should be of the form <major>.<minor>
@@ -118,6 +119,7 @@ class ExternalCameraDevice : public BnCameraDevice {
     std::vector<SupportedV4L2Format> mSupportedFormats;
     CroppingType mCroppingType;
 
+    std::unordered_map<std::string, std::shared_ptr<ExternalCameraDevice>> mPhysicalDevices;
     std::weak_ptr<ExternalCameraDeviceSession> mSession =
             std::weak_ptr<ExternalCameraDeviceSession>();
 
@@ -159,12 +161,23 @@ class ExternalCameraDevice : public BnCameraDevice {
             ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM,
             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
             ANDROID_SCALER_CROPPING_TYPE,
+            ANDROID_SENSOR_BLACK_LEVEL_PATTERN,
+            ANDROID_SENSOR_CALIBRATION_TRANSFORM1,
+            ANDROID_SENSOR_COLOR_TRANSFORM1,
+            ANDROID_SENSOR_FORWARD_MATRIX1,
             ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE,
+            ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT,
+            ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE,
+            ANDROID_SENSOR_INFO_LENS_SHADING_APPLIED,
             ANDROID_SENSOR_INFO_MAX_FRAME_DURATION,
             ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE,
             ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
+            ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,
             ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE,
+            ANDROID_SENSOR_INFO_WHITE_LEVEL,
+            ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY,
             ANDROID_SENSOR_ORIENTATION,
+            ANDROID_SENSOR_REFERENCE_ILLUMINANT1,
             ANDROID_SHADING_AVAILABLE_MODES,
             ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES,
             ANDROID_STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES,

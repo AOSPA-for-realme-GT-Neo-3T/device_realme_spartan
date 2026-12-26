@@ -204,9 +204,11 @@ void Route::meter(const uint8_t* data, size_t len) {
 // row was read out (1 - y0/height) of a frame earlier and exposed for the
 // exposure time before that; the VCM needs ~20 ms to settle before then.
 int64_t Route::settleNs(const Mode& m) const {
-    constexpr int64_t kFrameNs = 33333333, kVcmNs = 20000000, kLineNs = 9500;
+    constexpr int64_t kFrameNs = 33333333, kVcmNs = 20000000;
+    const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+    const int64_t lineNs = OmniExposure::timingForSensor(id).lineNs;
     const double fromTop = 1.0 - static_cast<double>(win[1]) / m.height;
-    const int64_t expo = std::min<int64_t>(45000000, int64_t{exposure.exposureLines()} * kLineNs);
+    const int64_t expo = std::min<int64_t>(45000000, int64_t{exposure.exposureLines()} * lineNs);
     return kVcmNs + static_cast<int64_t>(kFrameNs * fromTop) + expo;
 }
 
@@ -232,23 +234,63 @@ static void focusWindow(const AfControl& c, const Mode& m, int w[4]) {
     w[3] = y1;
 }
 
-AfReport Route::process(const AfControl& ctl, const uint8_t* data, size_t len, int64_t frameNs) {
+AfReport Route::process(const AfControl& ctl, const uint8_t* data, size_t len, int64_t frameNs,
+                        const SensorControl& sensorCtl) {
     const bool live = sensor >= 0 && sensorId >= 0 && sensorId <= 3;
-    const Mode& m = mode(live ? sensorId : 0);
+    const Mode& m = mode(live ? sensorId : activeSensorId);
     const bool usable = live && data && len == static_cast<size_t>(m.stride) * m.height;
-    if (usable) meter(data, len);
+    if (live && sensorCtl.manualExposure) {
+        int curLines = exposure.exposureLines();
+        int curGain = exposure.analogGainCode();
+        int wantLines = sensorCtl.exposureNs > 0
+                                ? OmniExposure::exposureNsToLines(sensorId, sensorCtl.exposureNs)
+                                : curLines;
+        int wantGain = sensorCtl.sensitivity > 0
+                               ? OmniExposure::isoToGainCode(sensorId, sensorCtl.sensitivity)
+                               : curGain;
+        if (wantLines != curLines) {
+            int applied = wantLines;
+            linesChanged = true;
+            if (control(sensor, V4L2_CID_EXPOSURE, applied, true)) curLines = applied;
+            else ALOGW("Manual exposure write %d failed for %s: %s", wantLines, m.sensor, strerror(errno));
+        }
+        if (wantGain != curGain) {
+            int applied = wantGain;
+            gainChanged = true;
+            if (control(sensor, V4L2_CID_ANALOGUE_GAIN, applied, true)) curGain = applied;
+            else ALOGW("Manual gain write %d failed for %s: %s", wantGain, m.sensor, strerror(errno));
+        }
+        exposure.setManual(curLines, curGain);
+    } else if (usable && !sensorCtl.aeLocked) {
+        meter(data, len);
+    }
     focusWindow(ctl, m, win);
     uint64_t key = 0;
     for (int i = 0; i < 4; ++i) key |= uint64_t{static_cast<uint16_t>(win[i])} << (16 * i);
     const uint8_t mode0 = af.mode(), state0 = af.state();
     const int code = af.step(ctl.mode, ctl.trigger, key, usable ? frameNs : 0, monoNs(),
-            settleNs(m), exposure.state() == OmniExposure::State::Searching,
+            settleNs(m), !sensorCtl.manualExposure && exposure.state() == OmniExposure::State::Searching,
             [&](double& score, double& level) {
                 double mean = 0.0;
                 focusMetric(data, len, m, win, score, mean);
                 level = std::max(0.0, mean - m.black);
             });
-    if (code >= 0 && lens >= 0) {
+    if (sensorCtl.manualFocus && ctl.mode == Autofocus::kModeOff &&
+        sensorCtl.focusDiopters >= 0.0f && lens >= 0) {
+        const float d = std::clamp(sensorCtl.focusDiopters, 0.0f, kMinFocusDiopters);
+        const int wantCode = std::clamp(
+                static_cast<int>(std::lround(d / kMinFocusDiopters * Autofocus::kMaxCode)),
+                0, Autofocus::kMaxCode);
+        if (wantCode != af.code()) {
+            int value = wantCode;
+            if (control(lens, V4L2_CID_FOCUS_ABSOLUTE, value, true)) {
+                af.setLensCode(value, monoNs());
+            } else if (!lensWriteFailed) {
+                lensWriteFailed = true;
+                ALOGW("AK7375C manual focus write failed: %s", strerror(errno));
+            }
+        }
+    } else if (code >= 0 && lens >= 0) {
         int value = code;
         if (!control(lens, V4L2_CID_FOCUS_ABSOLUTE, value, true) && !lensWriteFailed) {
             lensWriteFailed = true;
@@ -298,6 +340,7 @@ void Route::reset() {
         sensor=-1;
     }
     sensorId=-1;
+    activeSensorId=0;
     exposure={};
     gainChanged=linesChanged=false;
     for (unsigned i=enabled; i-->0;) {
@@ -351,6 +394,7 @@ bool Route::start(int id, int video) {
         if (ioctl(fd, MEDIA_IOC_SETUP_LINK, &link)) return fail("enable");
         ++enabled;
     }
+    activeSensorId = (id >= 0 && id <= 3) ? id : 0;
     const auto& m=mode(id);
     for (unsigned i=0; i<4; ++i) {
         std::string p=node(g.entities[i],false);
@@ -735,6 +779,26 @@ int checkGpu() {
             printf("     GPU passes: demosaic %.2f, chroma %.2f, denoise %.2f, sharpen %.2f ms\n",
                    t.passMs[0] / t.frames, t.passMs[1] / t.frames, t.passMs[2] / t.frames,
                    t.passMs[3] / t.frames);
+        {
+            const size_t fys = static_cast<size_t>(m.width) * m.height;
+            const size_t fcs = static_cast<size_t>(m.width / 2) * (m.height / 2);
+            std::vector<uint8_t> fa(fys + 2 * fcs), fb(fys + 2 * fcs);
+            const auto tf0 = std::chrono::steady_clock::now();
+            const int rfg = onGpu.convertFull(m.fourcc, raw, len, m.width, m.height, fa.data(),
+                                              m.width, fa.data() + fys, fa.data() + fys + fcs,
+                                              m.width / 2);
+            const auto tf1 = std::chrono::steady_clock::now();
+            const int rfc = onCpu.convertFull(m.fourcc, raw, len, m.width, m.height, fb.data(),
+                                              m.width, fb.data() + fys, fb.data() + fys + fcs,
+                                              m.width / 2);
+            const auto tf2 = std::chrono::steady_clock::now();
+            size_t fdiffer = 0;
+            for (size_t k = 0; k < fa.size(); ++k) fdiffer += fa[k] != fb[k];
+            printf("%s %s%ux%u FULL: GPU %.1f ms, CPU %.1f ms, %zu bytes differ\n",
+                   rfg || rfc || fdiffer ? "FAIL" : "PASS", m.sensor, m.width, m.height,
+                   msBetween(tf0, tf1), msBetween(tf1, tf2), fdiffer);
+            if (rfg || rfc || fdiffer) failed = 1;
+        }
         if (buf.get() >= 0) munmap(raw, len);
         g.releaseImports();
         if (differ || off) failed = 1;
@@ -766,6 +830,23 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
         frame = 1;
     }
     const raw10_isp isp = tuning(selectedId, &curve);
+    if (gpu) {
+        GpuFrame gf;
+        gf.raw = raw;
+        gf.len = len;
+        gf.dmabuf = -1;
+        gf.width = m.width;
+        gf.height = m.height;
+        gf.stride = m.stride;
+        gf.bayer = m.pattern;
+        gf.isp = &isp;
+        gf.y = static_cast<uint8_t*>(y);
+        gf.yStride = pitch;
+        gf.cb = static_cast<uint8_t*>(cb);
+        gf.cr = static_cast<uint8_t*>(cr);
+        gf.cStride = cp;
+        if (GpuIsp::instance().convertFull(gf)) return 0;
+    }
     const camera_plane py{static_cast<uint8_t*>(y), pitch*h, pitch};
     const camera_plane pu{static_cast<uint8_t*>(cb), cp*(h/2), cp};
     const camera_plane pv{static_cast<uint8_t*>(cr), cp*(h/2), cp};

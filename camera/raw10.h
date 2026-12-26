@@ -87,6 +87,14 @@ bool raw10_full_finish(const struct raw10_isp *isp, size_t width, size_t height,
                        struct camera_plane y, struct camera_plane u, struct camera_plane v,
                        struct camera_plane scratch);
 
+/* Unpack MIPI CSI-2 packed RAW10 (4 pixels per 5 bytes) into 16-bit
+ * little-endian RAW16 (values 0..1023 in the low 10 bits). dst_stride_bytes
+ * must be even and >= width * 2. */
+bool raw10_unpack_raw16(const uint8_t *raw, size_t raw_size, size_t stride,
+                        size_t width, size_t height,
+                        uint16_t *dst, size_t dst_size_bytes,
+                        size_t dst_stride_bytes);
+
 #ifdef __cplusplus
 }
 #endif

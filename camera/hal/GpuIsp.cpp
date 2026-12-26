@@ -35,9 +35,9 @@ struct Params {
     int32_t pass, rawW, rawH, rawStride, diag, swapRB, identity, sat;
     int32_t ccm[9];
     int32_t thresh, gain, yPitch, cPitch;
-    int32_t srcY, dstY, dstYOut, srcC, dstC, dstCOut;
+    int32_t srcY, dstY, dstYOut, srcC, dstC, dstCOut, full;
 };
-static_assert(sizeof(Params) == 108, "push constant layout");
+static_assert(sizeof(Params) == 112, "push constant layout");
 
 constexpr uint64_t kWaitNs = 2000000000ull;
 constexpr size_t kMaxImports = 8;
@@ -125,7 +125,7 @@ struct GpuIsp::Impl {
     VkBuffer importRaw(int fd, size_t len);
     void freeImport(Import& i);
     void releaseImports();
-    bool run(const GpuFrame& f);
+    bool run(const GpuFrame& f, bool fullRes);
 };
 
 GpuIsp::Impl::~Impl() {
@@ -429,17 +429,18 @@ VkBuffer GpuIsp::Impl::importRaw(int fd, size_t len) {
     return im.buf;
 }
 
-bool GpuIsp::Impl::run(const GpuFrame& f) {
+bool GpuIsp::Impl::run(const GpuFrame& f, bool fullRes) {
     const auto t0 = std::chrono::steady_clock::now();
     const raw10_isp& isp = *f.isp;
     const int W = static_cast<int>(f.width), H = static_cast<int>(f.height);
-    const int cw = W / 4, ch = H / 4, yw = W / 2, yh = H / 2;
+    const int cw = fullRes ? W / 2 : W / 4, ch = fullRes ? H / 2 : H / 4;
+    const int yw = fullRes ? W : W / 2, yh = fullRes ? H : H / 2;
     const int groups = (cw + 3) / 4;  // one invocation: 4 chroma samples, 8 luma per row
     const size_t yPitch = alignUp(8 * static_cast<size_t>(groups), 16);
     const size_t cPitch = alignUp(4 * static_cast<size_t>(groups), 16);
     const size_t ySize = yPitch * static_cast<size_t>(yh), cSize = cPitch * static_cast<size_t>(ch);
-    // work: Y0 | Y1 | Cb0 Cr0; out: Y | Cb Cr.
-    const size_t workSize = 2 * ySize + 2 * cSize, outSize = ySize + 2 * cSize;
+    // work: Y0 | Y1 | C0 (Cb+Cr) | C1 (Cb+Cr for 2nd full chroma smooth); out: Y | Cb Cr.
+    const size_t workSize = 2 * ySize + (fullRes ? 4 : 2) * cSize, outSize = ySize + 2 * cSize;
     if (work.size < workSize && !makeBuffer(work, workSize, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
         return false;
     if (out.size < outSize &&
@@ -524,7 +525,9 @@ bool GpuIsp::Impl::run(const GpuFrame& f) {
                   !m[5] && !m[6] && !m[7];
     pc.sat = isp.sat_q8 > 0 ? isp.sat_q8 : 256;
     for (int i = 0; i < 9; ++i) pc.ccm[i] = m[i];
-    pc.thresh = isp.denoise_y_thresh > 0 ? (isp.denoise_y_thresh * 255 + 109) / 219 : 0;
+    const int rawThresh = fullRes ? (isp.denoise_y_thresh * 3 / 2) : isp.denoise_y_thresh;
+    pc.thresh = isp.denoise_y_thresh > 0 ? (rawThresh * 255 + 109) / 219 : 0;
+    pc.full = fullRes ? 1 : 0;
     pc.gain = isp.sharpen_q8 > 0 ? isp.sharpen_q8 : 0;
     pc.yPitch = static_cast<int32_t>(yPitch);
     pc.cPitch = static_cast<int32_t>(cPitch);
@@ -575,22 +578,35 @@ bool GpuIsp::Impl::run(const GpuFrame& f) {
                       static_cast<uint32_t>(planes));
     };
     const int32_t workY0 = 0, workY1 = static_cast<int32_t>(ySize);
-    const int32_t workC = static_cast<int32_t>(2 * ySize), outY = 0;
-    const int32_t outC = static_cast<int32_t>(ySize);
+    const int32_t workC = static_cast<int32_t>(2 * ySize);
+    const int32_t workC1 = static_cast<int32_t>(2 * ySize + 2 * cSize);
+    const int32_t outY = 0, outC = static_cast<int32_t>(ySize);
     // 1. Demosaic, curve, CCM, YCbCr.
     pc.dstY = (denoise || sharpen) ? workY0 : outY;
     pc.dstYOut = !(denoise || sharpen);
     pc.dstC = smoothC ? workC : outC;
     pc.dstCOut = !smoothC;
-    dispatch(0, groups, ch, 1);
+    dispatch(fullRes ? 4 : 0, groups, ch, 1);
     stamp(1);
     barrier();
-    // 2. Chroma smoothing and luma denoise (independent).
+    // 2. Chroma smoothing (2 passes for full-res) and luma denoise.
     if (smoothC) {
-        pc.srcC = workC;
-        pc.dstC = outC;
-        pc.dstCOut = 1;
-        dispatch(1, (cw + 3) / 4, ch, 2);
+        if (fullRes) {
+            pc.srcC = workC;
+            pc.dstC = workC1;
+            pc.dstCOut = 0;
+            dispatch(1, (cw + 3) / 4, ch, 2);
+            barrier();
+            pc.srcC = workC1;
+            pc.dstC = outC;
+            pc.dstCOut = 1;
+            dispatch(1, (cw + 3) / 4, ch, 2);
+        } else {
+            pc.srcC = workC;
+            pc.dstC = outC;
+            pc.dstCOut = 1;
+            dispatch(1, (cw + 3) / 4, ch, 2);
+        }
     }
     stamp(2);
     if (denoise) {
@@ -697,9 +713,29 @@ bool GpuIsp::convert(const GpuFrame& f) {
     if (!available()) return false;
     std::lock_guard<std::mutex> l(lock);
     if (!impl->ok) return false;
-    if (!impl->run(f)) {
+    if (!impl->run(f, false)) {
         impl->ok = false;
         ALOGE("GPU ISP failed; the preview stays on the CPU");
+        return false;
+    }
+    return true;
+}
+
+bool GpuIsp::convertFull(const GpuFrame& f) {
+    const bool bayerOk = f.bayer == RAW10_BGGR || f.bayer == RAW10_GBRG ||
+                         f.bayer == RAW10_RGGB || f.bayer == RAW10_GRBG;
+    if (!f.isp || !f.y || !f.cb || !f.cr || !bayerOk || (f.width | f.height) % 4 ||
+        f.width < 8 || f.height < 8 || f.width > 16384 || f.height > 16384 ||
+        f.stride < f.width / 4 * 5 || f.stride > 65536 || f.stride % 4 ||
+        f.len < static_cast<size_t>(f.stride) * f.height || f.yStride < f.width ||
+        f.cStride < f.width / 2)
+        return false;
+    if (!available()) return false;
+    std::lock_guard<std::mutex> l(lock);
+    if (!impl->ok) return false;
+    if (!impl->run(f, true)) {
+        impl->ok = false;
+        ALOGE("GPU full-res ISP failed; falling back to CPU");
         return false;
     }
     return true;

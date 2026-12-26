@@ -38,6 +38,7 @@ class GpuIsp {
     // False if the GPU is unavailable or a step failed: the caller then runs
     // the CPU path. After a GPU error the instance stays off.
     bool convert(const GpuFrame& f);
+    bool convertFull(const GpuFrame& f);
     // Forgets imported dma-bufs (call when the V4L2 buffers are freed).
     void releaseImports();
     // Turns the GPU path off for the rest of the process.

@@ -1,0 +1,360 @@
+{
+  "camera_id_list": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4"
+  ],
+  "main_info": {
+    "version_code": "1.0.2",
+    "version_date": "20261226000000"
+  },
+  "device_info": {
+    "platform": "qcom",
+    "model": "RMX3371",
+    "device": "spartan"
+  },
+  "mode_type_list": {
+    "rear_main": [
+      "photo_mode",
+      "video_mode",
+      "professional_mode",
+      "portrait_mode"
+    ],
+    "rear_wide": [
+      "photo_mode",
+      "video_mode",
+      "professional_mode"
+    ],
+    "rear_macro": [
+      "photo_mode",
+      "macro_mode",
+      "portrait_mode"
+    ],
+    "front_main": [
+      "photo_mode",
+      "video_mode",
+      "portrait_mode"
+    ],
+    "rear_sat": [
+      "photo_mode",
+      "video_mode",
+      "professional_mode",
+      "portrait_mode"
+    ]
+  },
+  "mode_operation_mode": {
+    "photo_mode": "0",
+    "video_mode": "0",
+    "professional_mode": "0",
+    "portrait_mode": "0",
+    "macro_mode": "0"
+  },
+  "usecase_info": {
+    "standard_photo_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "single_photo_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "front_single_photo_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "simple_preview_case": [
+      {
+        "preview": "var_camera"
+      }
+    ],
+    "simple_photo_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "macro_capture_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "recorder_video_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "video_recorder": "var_camera"
+      }
+    ],
+    "codec_video_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "video": "var_camera"
+      }
+    ],
+    "professional_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      },
+      {
+        "raw16_output": "var_camera"
+      }
+    ],
+    "portrait_bokeh_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "single_portrait_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "front_single_mfnr_portrait_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "front_dual_portrait_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "portrait_single_frame_bokeh_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "portrait_bokeh_fallback_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "sat_photo_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "sat_photo_full_size_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "sat_photo_none_yuv_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "sat_photo_none_yuv_full_size_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "sat_night_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "sat_street_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "rear_dual_sat_hdr_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "rear_dual_sat_night_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "tiny_sat_photo_none_yuv_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "high_photo_remosaic_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "mfnr_photo_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ],
+    "video_frame_snapshot_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "video_recorder": "var_camera"
+      }
+    ],
+    "video_recorder_snapshot_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "video_recorder": "var_camera"
+      }
+    ],
+    "preset_recorder_video_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "video_recorder": "var_camera"
+      }
+    ],
+    "preset_codec_video_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "video_recorder": "var_camera"
+      }
+    ],
+    "preview_frame_case": [
+      {
+        "preview": "var_camera"
+      },
+      {
+        "capture": "var_camera"
+      }
+    ]
+  },
+  "feature_operation_mode": {},
+  "parameter_feature_mapping": {},
+  "capture_stream_number": {},
+  "mode_cameraType_sensor_number": {},
+  "support_default_preview_sizes": [
+    "1440X1080",
+    "1280X720",
+    "640X480"
+  ],
+  "support_default_video_sizes": [
+    "1920X1080",
+    "1280X720",
+    "640X480"
+  ],
+  "vendor_tag_type_values": {
+    "com.oplus.feature.hw.manufacturer.qualcomm": "1",
+    "com.oplus.ultrawide.support": "1",
+    "com.oplus.video.ultrawide.support": "1",
+    "com.oplus.feature.none.sat.rear.mode": "common,night,portrait,professional,commonVideo,macro",
+    "com.oplus.sat.use.hal": "1",
+    "com.oplus.feature.portrait.sat.camera.id.support": "0",
+    "com.oplus.feature.professional.raw.support": "1",
+    "com.oplus.single.portrait.support": "1",
+    "com.oplus.rear.portrait.blur.in.hal": "0",
+    "com.oplus.torch.flash.support": "1",
+    "com.oplus.feature.quickcameraswitch.enable": "1",
+    "com.oplus.feature.quickmodeswitch.enable": "1",
+    "com.oplus.quality.high.1080p.support": "1",
+    "com.oplus.high.picturesize.rear.main": "4624x3468",
+    "com.oplus.high.picturesize.rear.wide": "3264x2448",
+    "com.oplus.high.picturesize_front": "2328x1746",
+    "com.oplus.track.focus.support": "0",
+    "com.oplus.mono.filter.support": "0",
+    "com.oplus.mono.id.include.in.sat": "0",
+    "com.oplus.long.exposure.support": "0",
+    "com.oplus.video.stabilization.by.aps": "0",
+    "com.oplus.video.stabilization.front.by.aps": "0",
+    "com.oplus.zsl.capture.no.need.preview.stream": "0",
+    "com.oplus.ultra.wide.4K.or.60fps.support": "0",
+    "com.oplus.slowmotion.h265.support": "0",
+    "com.oplus.feature.slow.video.support": "0",
+    "com.oplus.feature.ultra.night.video.support": "0",
+    "com.oplus.support.raw.hdr": "0",
+    "com.oplus.sat.need.set.zoomratio": "1",
+    "com.oplus.sat.ultrawide.zoom.range": "0.6,1.0",
+    "com.oplus.sat.main.zoom.range": "1.0,8.0",
+    "com.oplus.sat.zoom.marked.zoomvalues": "0.6,1.0,2.0,5.0",
+    "com.oplus.sat.wide.support.imagesizes": "4624x3468",
+    "com.oplus.sat.ultra.support.imagesizes": "3264x2448",
+    "com.oplus.sat.tele.support.imagesizes": "4624x3468"
+  },
+  "dng_description": {
+    "rear_main": "RMX3371 OV64B",
+    "rear_wide": "RMX3371 HI846",
+    "rear_tele": "RMX3371"
+  }
+}

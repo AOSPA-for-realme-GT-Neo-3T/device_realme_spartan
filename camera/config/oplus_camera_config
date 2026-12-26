@@ -1,0 +1,230 @@
+[
+  {
+    "VendorTag": "com.oplus.feature.hw.manufacturer.qualcomm",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.ultrawide.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.video.ultrawide.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.none.sat.rear.mode",
+    "Type": "String",
+    "Count": "1",
+    "Value": "common,night,portrait,professional,commonVideo,macro"
+  },
+  {
+    "VendorTag": "com.oplus.sat.use.hal",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.portrait.sat.camera.id.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.professional.raw.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.single.portrait.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.rear.portrait.blur.in.hal",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.torch.flash.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.quickcameraswitch.enable",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.quickmodeswitch.enable",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.quality.high.1080p.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.high.picturesize.rear.main",
+    "Type": "Int32",
+    "Count": "2",
+    "Value": "4624x3468"
+  },
+  {
+    "VendorTag": "com.oplus.high.picturesize.rear.wide",
+    "Type": "Int32",
+    "Count": "2",
+    "Value": "3264x2448"
+  },
+  {
+    "VendorTag": "com.oplus.high.picturesize_front",
+    "Type": "Int32",
+    "Count": "2",
+    "Value": "2328x1746"
+  },
+  {
+    "VendorTag": "com.oplus.ultra.wide.high.supported.picturesize",
+    "Type": "Int32",
+    "Count": "2",
+    "Value": "3264x2448"
+  },
+  {
+    "VendorTag": "com.oplus.track.focus.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.mono.filter.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.mono.id.include.in.sat",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.long.exposure.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.video.stabilization.by.aps",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.video.stabilization.front.by.aps",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.zsl.capture.no.need.preview.stream",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.camera.preview.hdr.enable",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.camera.preview.hdr.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.ultra.wide.4K.or.60fps.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.slowmotion.h265.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.slow.video.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.ultra.night.video.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.support.raw.hdr",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.sat.need.set.zoomratio",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.sat.ultrawide.zoom.range",
+    "Type": "Float",
+    "Count": "2",
+    "Value": "0.6,1.0"
+  },
+  {
+    "VendorTag": "com.oplus.sat.main.zoom.range",
+    "Type": "Float",
+    "Count": "2",
+    "Value": "1.0,8.0"
+  },
+  {
+    "VendorTag": "com.oplus.sat.zoom.marked.zoomvalues",
+    "Type": "Float",
+    "Count": "4",
+    "Value": "0.6,1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.sat.wide.support.imagesizes",
+    "Type": "String",
+    "Count": "1",
+    "Value": "4624x3468"
+  },
+  {
+    "VendorTag": "com.oplus.sat.ultra.support.imagesizes",
+    "Type": "String",
+    "Count": "1",
+    "Value": "3264x2448"
+  },
+  {
+    "VendorTag": "com.oplus.sat.tele.support.imagesizes",
+    "Type": "String",
+    "Count": "1",
+    "Value": "4624x3468"
+  }
+]

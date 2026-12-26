@@ -1,3 +1,4 @@
+#include <algorithm>
 /*
  * Copyright (C) 2022 The Android Open Source Project
  *
@@ -111,6 +112,7 @@ using ::aidl::android::hardware::graphics::common::Dataspace;
 using ::android::hardware::camera::common::V1_0::helper::ExifUtils;
 
 // Static instances
+const int ExternalCameraDeviceSession::kMaxRawStream;
 const int ExternalCameraDeviceSession::kMaxProcessedStream;
 const int ExternalCameraDeviceSession::kMaxStallStream;
 HandleImporter ExternalCameraDeviceSession::sHandleImporter;
@@ -126,6 +128,7 @@ ExternalCameraDeviceSession::ExternalCameraDeviceSession(
       mSupportedFormats(sortedFormats),
       mCroppingType(croppingType),
       mCameraId(cameraId),
+      mActiveSensor(cfg.cameraIdOffset),
       mV4l2Fd(std::move(v4l2Fd)),
       mMaxThumbResolution(getMaxThumbResolution()),
       mMaxJpegResolution(getMaxJpegResolution()) {}
@@ -261,13 +264,13 @@ ScopedAStatus ExternalCameraDeviceSession::constructDefaultRequestSettings(
         case RequestTemplate::PREVIEW:
         case RequestTemplate::STILL_CAPTURE:
         case RequestTemplate::VIDEO_RECORD:
-        case RequestTemplate::VIDEO_SNAPSHOT: {
+        case RequestTemplate::VIDEO_SNAPSHOT:
+        case RequestTemplate::MANUAL: {
             *_aidl_return = mDefaultRequests[in_type];
             break;
         }
-        case RequestTemplate::MANUAL:
         case RequestTemplate::ZERO_SHUTTER_LAG:
-            // Don't support MANUAL, ZSL templates
+            // Don't support ZSL template
             status = Status::ILLEGAL_ARGUMENT;
             break;
         default:
@@ -362,7 +365,7 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
     }
 
     mBlobBufferSize = blobBufferSize;
-    const auto& sensorMode = camss::mode(mCfg.cameraIdOffset);
+    const auto& sensorMode = camss::mode(mActiveSensor);
     mOutputThread->fullSize = {static_cast<int32_t>(sensorMode.width),
                                static_cast<int32_t>(sensorMode.height)};
     status = mOutputThread->allocateIntermediateBuffers(
@@ -390,6 +393,7 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
             case PixelFormat::YCBCR_420_888:
             case PixelFormat::YV12:  // Used by SurfaceTexture
             case PixelFormat::Y16:
+            case PixelFormat::RAW16:
                 // No override
                 out[i].overrideFormat = in_requestedConfiguration.streams[i].format;
                 break;
@@ -554,6 +558,38 @@ static camss::AfControl afControl(const common::V1_0::helper::CameraMetadata& s)
     return c;
 }
 
+static camss::SensorControl sensorControl(const common::V1_0::helper::CameraMetadata& s) {
+    camss::SensorControl sc;
+    uint8_t controlMode = ANDROID_CONTROL_MODE_AUTO;
+    uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
+    uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
+    camera_metadata_ro_entry e = s.find(ANDROID_CONTROL_MODE);
+    if (e.count == 1) controlMode = e.data.u8[0];
+    e = s.find(ANDROID_CONTROL_AE_MODE);
+    if (e.count == 1) aeMode = e.data.u8[0];
+    e = s.find(ANDROID_CONTROL_AE_LOCK);
+    if (e.count == 1 && e.data.u8[0] == ANDROID_CONTROL_AE_LOCK_ON) sc.aeLocked = true;
+    sc.manualExposure = (controlMode == ANDROID_CONTROL_MODE_OFF ||
+                         aeMode == ANDROID_CONTROL_AE_MODE_OFF);
+    if (sc.manualExposure) {
+        e = s.find(ANDROID_SENSOR_EXPOSURE_TIME);
+        if (e.count == 1 && e.data.i64[0] > 0) sc.exposureNs = e.data.i64[0];
+        e = s.find(ANDROID_SENSOR_SENSITIVITY);
+        if (e.count == 1 && e.data.i32[0] > 0) sc.sensitivity = e.data.i32[0];
+    }
+    e = s.find(ANDROID_CONTROL_AF_MODE);
+    if (e.count == 1) afMode = e.data.u8[0];
+    if (controlMode == ANDROID_CONTROL_MODE_OFF) afMode = ANDROID_CONTROL_AF_MODE_OFF;
+    if (afMode == ANDROID_CONTROL_AF_MODE_OFF) {
+        e = s.find(ANDROID_LENS_FOCUS_DISTANCE);
+        if (e.count == 1 && std::isfinite(e.data.f[0]) && e.data.f[0] >= 0.0f) {
+            sc.manualFocus = true;
+            sc.focusDiopters = e.data.f[0];
+        }
+    }
+    return sc;
+}
+
 Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureRequest& request) {
     ATRACE_CALL();
     Status status = initStatus();
@@ -674,6 +710,31 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
         }
     }
 
+    float reqZoom = 1.0f;
+    bool reqFromZoomRatio = false;
+    {
+        camera_metadata_ro_entry maxZoomEntry =
+                mCameraCharacteristics.find(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+        reqZoom = requestZoom(mLatestReqSetting,
+                              mCameraCharacteristics.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE),
+                              maxZoomEntry.count ? maxZoomEntry.data.f[0] : 1.0f,
+                              &reqFromZoomRatio, mCfg.minZoom);
+    }
+    if (mCfg.isLogicalRear) {
+        int wantSensor = mActiveSensor;
+        if (reqZoom < 0.92f) {
+            wantSensor = 0;  // HI846 ultrawide (0.6x)
+        } else if (reqZoom >= 0.98f) {
+            wantSensor = 2;  // OV64B main (1x..8x)
+        }
+        if (wantSensor != mActiveSensor) {
+            if (!switchLogicalSensorLocked(wantSensor)) {
+                ALOGW("%s: logical switch to sensor %d failed, staying on %d", __FUNCTION__,
+                      wantSensor, mActiveSensor);
+            }
+        }
+    }
+
     nsecs_t shutterTs = 0;
     std::unique_ptr<V4L2Frame> frameIn = dequeueV4l2FrameLocked(&shutterTs);
     if (frameIn == nullptr) {
@@ -696,8 +757,9 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
         uint8_t* raw = nullptr;
         size_t rawSize = 0;
         if (muted || halReq->frameIn->getData(&raw, &rawSize) != 0) raw = nullptr;
+        const camss::SensorControl sc = sensorControl(mLatestReqSetting);
         const camss::AfReport af =
-                mRoute.process(afControl(mLatestReqSetting), raw, rawSize, shutterTs);
+                mRoute.process(afControl(mLatestReqSetting), raw, rawSize, shutterTs, sc);
         // Flash and AE state for this frame (the LED change applies to later frames).
         camss::FlashControl::Frame ff;
         ff.endNs = raw ? shutterTs : 0;
@@ -718,6 +780,20 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
                   mFlash.dark() ? 1 : 0);
         halReq->ae.state = fl.aeState;
         halReq->ae.flashState = fl.flashState;
+        halReq->ae.lock = sc.aeLocked ? ANDROID_CONTROL_AE_LOCK_ON : ANDROID_CONTROL_AE_LOCK_OFF;
+        halReq->ae.exposureNs = mRoute.appliedExposureNs();
+        halReq->ae.sensitivity = mRoute.appliedSensitivity();
+        halReq->ae.frameDurationNs = mRoute.appliedFrameDurationNs();
+        halReq->ae.rollingShutterSkewNs = mRoute.rollingShutterSkewNs();
+        halReq->ae.blackLevel = camss::mode(mActiveSensor).black;
+        halReq->ae.zoomRatio = reqZoom;
+        halReq->ae.fromZoomRatio = reqFromZoomRatio;
+        if (mCfg.isLogicalRear) {
+            halReq->ae.activePhysicalId = (mActiveSensor == 0) ? "2" :
+                                          (mActiveSensor == 3) ? "3" : "0";
+        }
+        halReq->isLogicalRear = mCfg.isLogicalRear;
+        halReq->activeSensor = mActiveSensor;
         halReq->af.state = af.state;
         halReq->af.lensState = af.lensState;
         halReq->af.focusDistance = af.diopters;
@@ -1069,14 +1145,36 @@ status_t ExternalCameraDeviceSession::initDefaultRequests() {
             case RequestTemplate::VIDEO_SNAPSHOT:
                 intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
                 break;
+            case RequestTemplate::MANUAL:
+                intent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
+                break;
             default:
                 ALOGV("%s: unsupported RequestTemplate type %d", __FUNCTION__, type);
                 continue;
         }
         UPDATE(mdCopy, ANDROID_CONTROL_CAPTURE_INTENT, &intent, 1);
-        // With a lens: continuous picture AF, or video AF for recording.
+        // With a lens: continuous picture AF, or video AF for recording; OFF for MANUAL.
         uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
-        if (camss::hasFocusLens(mCfg.cameraIdOffset)) {
+        if (type == RequestTemplate::MANUAL) {
+            const uint8_t manualMode = ANDROID_CONTROL_MODE_OFF;
+            const uint8_t aeOff = ANDROID_CONTROL_AE_MODE_OFF;
+            const auto timing = camss::OmniExposure::timingForSensor(mCfg.cameraIdOffset);
+            const int64_t defExpNs = camss::OmniExposure::linesToExposureNs(
+                    mCfg.cameraIdOffset, timing.startLines);
+            const int32_t defIso = camss::OmniExposure::gainCodeToIso(
+                    mCfg.cameraIdOffset, timing.startGain);
+            const int64_t defFrameNs = camss::OmniExposure::frameDurationNs(
+                    mCfg.cameraIdOffset, timing.startLines);
+            const float defFocus = 0.0f;
+            UPDATE(mdCopy, ANDROID_CONTROL_MODE, &manualMode, 1);
+            UPDATE(mdCopy, ANDROID_CONTROL_AE_MODE, &aeOff, 1);
+            UPDATE(mdCopy, ANDROID_SENSOR_EXPOSURE_TIME, &defExpNs, 1);
+            UPDATE(mdCopy, ANDROID_SENSOR_SENSITIVITY, &defIso, 1);
+            UPDATE(mdCopy, ANDROID_SENSOR_FRAME_DURATION, &defFrameNs, 1);
+            if (camss::hasFocusLens(mCfg.cameraIdOffset)) {
+                UPDATE(mdCopy, ANDROID_LENS_FOCUS_DISTANCE, &defFocus, 1);
+            }
+        } else if (camss::hasFocusLens(mCfg.cameraIdOffset)) {
             afMode = (type == RequestTemplate::VIDEO_RECORD ||
                       type == RequestTemplate::VIDEO_SNAPSHOT)
                              ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -1116,7 +1214,7 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
         return ret;
     }
 
-    const auto& m = camss::mode(mCfg.cameraIdOffset);
+    const auto& m = camss::mode(mActiveSensor);
     v4l2_format fmt{};
     if (v4l2Fmt.fourcc != m.fourcc || !camss::format(mV4l2Fd.get(), m, &fmt)) {
         ALOGE("CAMSS packed format or stride mismatch for %s", mCameraId.c_str());
@@ -1207,7 +1305,7 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
         v4l2_buf_type capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         // The OV drivers already retry timed-out identity reads. Another
         // STREAMON would also replay power sequencing and register writes.
-        const bool omni = mCfg.cameraIdOffset == 2 || mCfg.cameraIdOffset == 3;
+        const bool omni = mActiveSensor == 2 || mActiveSensor == 3;
         for (int attempt = 0; ; ++attempt) {
             if (omni) {
                 ret = ioctl(mV4l2Fd.get(), VIDIOC_STREAMON, &capture_type);
@@ -1328,7 +1426,7 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
     // Report one accepted RAW buffer per configuration, without saving pixels.
     if (mFirstRequest) {
         ALOGI("spartan first RAW buffer camera=%s sensor=%sbytes=%u",
-              mCameraId.c_str(), camss::mode(mCfg.cameraIdOffset).sensor,
+              mCameraId.c_str(), camss::mode(mActiveSensor).sensor,
               buffer.plane.bytesused);
     }
 
@@ -1408,9 +1506,20 @@ bool ExternalCameraDeviceSession::isSupported(
                 return false;
             }
             break;
+        case PixelFormat::RAW16:
+            if (ds != Dataspace::ARBITRARY && ds != Dataspace::UNKNOWN) {
+                ALOGI("%s: RAW16 does not support dataSpace %x", __FUNCTION__, ds);
+                return false;
+            }
+            break;
         default:
             ALOGI("%s: does not support format %x", __FUNCTION__, fmt);
             return false;
+    }
+
+    if (fmt == PixelFormat::RAW16) {
+        const auto& m = camss::mode(devCfg.cameraIdOffset);
+        return width == m.width && height == m.height;
     }
 
     if (fmt == PixelFormat::BLOB) {
@@ -1488,6 +1597,63 @@ ScopedAStatus ExternalCameraDeviceSession::repeatingRequestEnd(
         int32_t /*in_frameNumber*/, const std::vector<int32_t>& /*in_streamIds*/) {
     // TODO: Figure this one out.
     return fromStatus(Status::OK);
+}
+
+bool ExternalCameraDeviceSession::switchLogicalSensorLocked(int wantSensor) {
+    {
+        std::unique_lock<std::mutex> lk(mV4l2BufferLock);
+        if (mNumDequeuedV4l2Buffers != 0) {
+            if (waitForV4L2BufferReturnLocked(lk) != 0) {
+                ALOGE("%s: timed out waiting for V4L2 buffers before switch", __FUNCTION__);
+                return false;
+            }
+        }
+    }
+    const int oldSensor = mActiveSensor;
+    const double fps = mV4l2StreamingFps;
+    camss::Graph g;
+    if (!g.discover(wantSensor)) {
+        ALOGE("%s: graph discover failed for sensor %d", __FUNCTION__, wantSensor);
+        return false;
+    }
+    unique_fd newFd(::open(g.video.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    if (newFd.get() < 0) {
+        ALOGE("%s: open %s failed: %s", __FUNCTION__, g.video.c_str(), strerror(errno));
+        return false;
+    }
+    if (v4l2StreamOffLocked() != OK) {
+        ALOGE("%s: stream off failed for sensor %d", __FUNCTION__, oldSensor);
+        return false;
+    }
+    mRoute.reset();
+    mV4l2Fd = std::move(newFd);
+    if (!mRoute.start(wantSensor, mV4l2Fd.get())) {
+        ALOGE("%s: route start failed for sensor %d, restoring %d", __FUNCTION__, wantSensor,
+              oldSensor);
+        camss::Graph oldG;
+        if (oldG.discover(oldSensor)) {
+            mV4l2Fd.reset(::open(oldG.video.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+            if (mV4l2Fd.get() >= 0) mRoute.start(oldSensor, mV4l2Fd.get());
+        }
+        const auto& om = camss::mode(oldSensor);
+        SupportedV4L2Format oldFmt{static_cast<int32_t>(om.width / 2), static_cast<int32_t>(om.height / 2), om.fourcc, {{1, 30}}};
+        configureV4l2StreamLocked(oldFmt, fps);
+        return false;
+    }
+    mActiveSensor = wantSensor;
+    const auto& nm = camss::mode(wantSensor);
+    SupportedV4L2Format newFmt{static_cast<int32_t>(nm.width / 2), static_cast<int32_t>(nm.height / 2), nm.fourcc, {{1, 30}}};
+    if (configureV4l2StreamLocked(newFmt, fps) != 0) {
+        ALOGE("%s: configure failed for sensor %d", __FUNCTION__, wantSensor);
+        return false;
+    }
+    mOutputThread->resetForSensorSwitch(static_cast<int>(nm.width / 2),
+                                        static_cast<int>(nm.height / 2),
+                                        static_cast<int>(nm.width),
+                                        static_cast<int>(nm.height));
+    ALOGI("Spartan logical rear camera %s switched sensor %d -> %d (%s%ux%u)",
+          mCameraId.c_str(), oldSensor, wantSensor, nm.sensor, nm.width, nm.height);
+    return true;
 }
 
 int ExternalCameraDeviceSession::v4l2StreamOffLocked() {
@@ -1685,6 +1851,7 @@ Status ExternalCameraDeviceSession::isStreamCombinationSupported(
         return Status::ILLEGAL_ARGUMENT;
     }
 
+    int numRawStream = 0;
     int numProcessedStream = 0;
     int numStallStream = 0;
     for (const auto& stream : config.streams) {
@@ -1692,11 +1859,19 @@ Status ExternalCameraDeviceSession::isStreamCombinationSupported(
         if (!isSupported(stream, supportedFormats, devCfg)) {
             return Status::ILLEGAL_ARGUMENT;
         }
-        if (stream.format == PixelFormat::BLOB) {
+        if (stream.format == PixelFormat::RAW16) {
+            numRawStream++;
+        } else if (stream.format == PixelFormat::BLOB) {
             numStallStream++;
         } else {
             numProcessedStream++;
         }
+    }
+
+    if (numRawStream > kMaxRawStream) {
+        ALOGE("%s: too many raw streams (expect <= %d, got %d)", __FUNCTION__,
+              kMaxRawStream, numRawStream);
+        return Status::ILLEGAL_ARGUMENT;
     }
 
     if (numProcessedStream > kMaxProcessedStream) {
@@ -2214,6 +2389,9 @@ Status ExternalCameraDeviceSession::OutputThread::allocateIntermediateBuffers(
 
     // Allocating scaled buffers
     for (const auto& stream : streams) {
+        if (stream.format == PixelFormat::RAW16) {
+            continue;  // RAW16 unpacks directly from the V4L2 RAW10 buffer
+        }
         Size sz = {stream.width, stream.height};
         // Also at the frame's own size: with digital zoom that output is scaled too.
         if (sz.width > v4lSize.width || sz.height > v4lSize.height) {
@@ -2284,6 +2462,32 @@ Status ExternalCameraDeviceSession::OutputThread::submitRequest(
     lk.unlock();
     mRequestCond.notify_one();
     return Status::OK;
+}
+
+void ExternalCameraDeviceSession::OutputThread::resetForSensorSwitch(int w, int h, int fullW,
+                                                                      int fullH) {
+    std::lock_guard<std::mutex> lk(mBufferLock);
+    mPreview.resetCurve();
+    mScaledYu12Frames.clear();
+    mIntermediateBuffers.clear();
+    mZoomFrame.reset();
+    if (mYu12Frame == nullptr || static_cast<int>(mYu12Frame->mWidth) != w ||
+        static_cast<int>(mYu12Frame->mHeight) != h) {
+        mYu12Frame = std::make_shared<AllocatedFrame>(w, h);
+        if (mYu12Frame->allocate(&mYu12FrameLayout) != 0) {
+            ALOGE("%s: allocating %dx%d YU12 frame failed", __FUNCTION__, w, h);
+        }
+    }
+    fullSize = {fullW, fullH};
+    if (mFullFrame != nullptr && (static_cast<int>(mFullFrame->mWidth) != fullW ||
+                                  static_cast<int>(mFullFrame->mHeight) != fullH)) {
+        mFullFrame = std::make_shared<AllocatedFrame>(fullW, fullH);
+        if (mFullFrame->allocate() != 0) {
+            ALOGE("%s: allocating %dx%d full frame failed", __FUNCTION__, fullW, fullH);
+            mFullFrame.reset();
+        }
+    }
+    mMuteTestPatternFrame.resize(static_cast<size_t>(w) * h * 3);
 }
 
 void ExternalCameraDeviceSession::OutputThread::flush() {
@@ -2781,8 +2985,7 @@ int ExternalCameraDeviceSession::OutputThread::createJpegLocked(
      * used whole or centre-cropped (never scaled: that would soften them). */
     if (jpegSize.width > mYu12Frame->mWidth || jpegSize.height > mYu12Frame->mHeight) {
         YCbCrLayout fl;
-        if (mFullFrame == nullptr || mRawData == nullptr || mFullFrame->getLayout(&fl) != 0 ||
-            jpegSize.width > mFullFrame->mWidth || jpegSize.height > mFullFrame->mHeight) {
+        if (mFullFrame == nullptr || mRawData == nullptr || mFullFrame->getLayout(&fl) != 0) {
             return lfail("%s: no full-size source for %dx%d", __FUNCTION__, jpegSize.width,
                          jpegSize.height);
         }
@@ -2796,11 +2999,25 @@ int ExternalCameraDeviceSession::OutputThread::createJpegLocked(
               mFullFrame->mHeight,
               static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now() - t0).count()));
-        IMapper::Rect crop{.left = ((mFullFrame->mWidth - jpegSize.width) / 2) & ~1,
-                           .top = ((mFullFrame->mHeight - jpegSize.height) / 2) & ~1,
-                           .width = jpegSize.width,
-                           .height = jpegSize.height};
-        if (mZoom > 1.0f) {
+        const bool needScaleUp = jpegSize.width > mFullFrame->mWidth ||
+                                 jpegSize.height > mFullFrame->mHeight;
+        IMapper::Rect crop{};
+        if (needScaleUp) {
+            if (getCropRect(mCroppingType,
+                            Size{static_cast<int32_t>(mFullFrame->mWidth),
+                                 static_cast<int32_t>(mFullFrame->mHeight)},
+                            jpegSize, &crop) != 0) {
+                crop = {.left = 0, .top = 0,
+                        .width = static_cast<int32_t>(mFullFrame->mWidth),
+                        .height = static_cast<int32_t>(mFullFrame->mHeight)};
+            }
+        } else {
+            crop = {.left = ((mFullFrame->mWidth - jpegSize.width) / 2) & ~1,
+                    .top = ((mFullFrame->mHeight - jpegSize.height) / 2) & ~1,
+                    .width = jpegSize.width,
+                    .height = jpegSize.height};
+        }
+        if (needScaleUp || mZoom > 1.0f) {
             // Digital zoom: the centred crop scaled back up to the requested size.
             const IMapper::Rect z = zoomRect(crop.width, crop.height, mZoom);
             crop.left += z.left;
@@ -2955,12 +3172,11 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
         return true;
     }
     {
-        bool fromRatio = false;
-        camera_metadata_ro_entry maxZoom =
-                mCameraCharacteristics.find(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
-        mZoom = requestZoom(req->setting,
-                            mCameraCharacteristics.find(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE),
-                            maxZoom.count ? maxZoom.data.f[0] : 1.0f, &fromRatio);
+        if (req->isLogicalRear && req->activeSensor == 0) {
+            mZoom = std::clamp(req->ae.zoomRatio / 0.6f, 1.0f, 4.0f);
+        } else {
+            mZoom = std::max(1.0f, req->ae.zoomRatio);
+        }
     }
 
     auto onDeviceError = [&](auto... args) {
@@ -3110,6 +3326,55 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                 if (ret != 0) {
                     lk.unlock();
                     return onDeviceError("%s: createJpegLocked failed with %d", __FUNCTION__, ret);
+                }
+            } break;
+            case PixelFormat::RAW16: {
+                uint32_t rowStrideBytes = 0;
+                if (sHandleImporter.getMonoPlanarStrideBytes(*(halBuf.bufPtr), &rowStrideBytes) != OK ||
+                    rowStrideBytes < static_cast<uint32_t>(halBuf.width) * 2u ||
+                    (rowStrideBytes & 1u) != 0) {
+                    rowStrideBytes = static_cast<uint32_t>(halBuf.width) * 2u;
+                    ALOGW("%s: RAW16 using packed stride %u bytes for %dx%d",
+                          __FUNCTION__, rowStrideBytes, halBuf.width, halBuf.height);
+                }
+                android::Rect outRect{0, 0, halBuf.width, halBuf.height};
+                void* outPtr = sHandleImporter.lock(
+                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
+                if (!outPtr) {
+                    ALOGE("%s: failed to lock RAW16 buffer %dx%d", __FUNCTION__,
+                          halBuf.width, halBuf.height);
+                    halBuf.fenceTimeout = true;
+                    break;
+                }
+                const size_t dstSize = static_cast<size_t>(rowStrideBytes) * halBuf.height;
+                bool ok = false;
+                if (mRawData == nullptr) {
+                    uint16_t black = 64;
+                    camera_metadata_ro_entry bl =
+                            mCameraCharacteristics.find(ANDROID_SENSOR_BLACK_LEVEL_PATTERN);
+                    if (bl.count >= 1) black = static_cast<uint16_t>(bl.data.i32[0]);
+                    uint8_t* dstBytes = static_cast<uint8_t*>(outPtr);
+                    for (int32_t row = 0; row < halBuf.height; ++row) {
+                        uint16_t* line = reinterpret_cast<uint16_t*>(dstBytes + row * rowStrideBytes);
+                        std::fill_n(line, halBuf.width, black);
+                    }
+                    ok = true;
+                } else if (halBuf.height > 0 && (mRawSize % static_cast<size_t>(halBuf.height)) == 0) {
+                    const size_t rawStride = mRawSize / static_cast<size_t>(halBuf.height);
+                    ok = raw10_unpack_raw16(mRawData, mRawSize, rawStride,
+                                            static_cast<size_t>(halBuf.width),
+                                            static_cast<size_t>(halBuf.height),
+                                            static_cast<uint16_t*>(outPtr), dstSize,
+                                            rowStrideBytes);
+                }
+                int relFence = sHandleImporter.unlock(*(halBuf.bufPtr));
+                if (relFence >= 0) {
+                    halBuf.acquireFence = relFence;
+                }
+                if (!ok) {
+                    ALOGE("%s: raw10_unpack_raw16 failed (%dx%d rawSize=%zu dstStride=%u)",
+                          __FUNCTION__, halBuf.width, halBuf.height, mRawSize, rowStrideBytes);
+                    halBuf.fenceTimeout = true;
                 }
             } break;
             case PixelFormat::Y16: {

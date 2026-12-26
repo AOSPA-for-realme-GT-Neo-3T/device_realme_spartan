@@ -122,6 +122,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
             const std::vector<SupportedV4L2Format>& supportedFormats,
             const ExternalCameraConfig& devCfg);
 
+    static const int kMaxRawStream = 1;
     static const int kMaxProcessedStream = 2;
     static const int kMaxStallStream = 1;
     static const uint32_t kMaxBytesPerPixel = 3;
@@ -155,7 +156,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         // when requesting 1st buffer from a stream.
         // TODO: consider a separate timeout for new vs. steady state?
         // TODO: or make sure framework is warming up the pipeline during configure new stream?
-        static const int kReqProcTimeoutMs = 132;
+        static const int kReqProcTimeoutMs = 1000;
 
         static const int kReqWaitTimeoutMs = 33;
         static const int kReqWaitTimesWarn = 90;   // 33ms * 90 ~= 3 sec
@@ -179,6 +180,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                                            uint32_t blobBufferSize);
         Status submitRequest(const std::shared_ptr<HalRequest>&);
         void flush();
+        void resetForSensorSwitch(int w, int h, int fullW, int fullH);
         void dump(int fd);
         bool threadLoop() override;
 
@@ -271,6 +273,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                                const AeResult& ae, const AfResult& af);
     int configureV4l2StreamLocked(const SupportedV4L2Format& fmt, double fps = 0.0);
     int v4l2StreamOffLocked();
+    bool switchLogicalSensorLocked(int wantSensor);
 
 
 
@@ -334,6 +337,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
 
     // Not protected by mLock, this is almost a const.
     // Setup in constructor, reset in close() after OutputThread is joined
+    int mActiveSensor = 0;
     camss::Route mRoute;
     unique_fd mV4l2Fd;
     // Rear cameras: flash and AE state per request (request thread, mLock).

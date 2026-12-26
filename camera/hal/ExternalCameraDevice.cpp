@@ -66,10 +66,24 @@ ndk::ScopedAStatus ExternalCameraDevice::getCameraCharacteristics(CameraMetadata
     return fromStatus(Status::OK);
 }
 
-ndk::ScopedAStatus ExternalCameraDevice::getPhysicalCameraCharacteristics(const std::string&,
-                                                                          CameraMetadata*) {
-    ALOGE("%s: Physical camera functions are not supported for external cameras.", __FUNCTION__);
-    return fromStatus(Status::ILLEGAL_ARGUMENT);
+ndk::ScopedAStatus ExternalCameraDevice::getPhysicalCameraCharacteristics(
+        const std::string& in_physicalCameraId, CameraMetadata* _aidl_return) {
+    if (_aidl_return == nullptr) {
+        return fromStatus(Status::ILLEGAL_ARGUMENT);
+    }
+    auto it = mPhysicalDevices.find(in_physicalCameraId);
+    if (it == mPhysicalDevices.end()) {
+        ALOGE("%s: Unknown physical camera id %s for camera %s", __FUNCTION__,
+              in_physicalCameraId.c_str(), mCameraId.c_str());
+        return fromStatus(Status::ILLEGAL_ARGUMENT);
+    }
+    return it->second->getCameraCharacteristics(_aidl_return);
+}
+
+void ExternalCameraDevice::setPhysicalDevices(
+        std::unordered_map<std::string, std::shared_ptr<ExternalCameraDevice>> devs) {
+    Mutex::Autolock _l(mLock);
+    mPhysicalDevices = std::move(devs);
 }
 
 ndk::ScopedAStatus ExternalCameraDevice::getResourceCost(CameraResourceCost* _aidl_return) {
@@ -236,6 +250,9 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int) {
     add(960,540);
     add(1024,768);
     add(1280,720);
+    add(1440,1080);
+    add(1600,1200);
+    add(1920,1080);
     add(m.width/2,m.height/2);
 }
 
@@ -322,6 +339,13 @@ status_t ExternalCameraDevice::initAvailableCapabilities(
     }
     if (hasColor) {
         availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE);
+        if (mCfg.isLogicalRear) {
+            availableCapabilities.push_back(
+                    ANDROID_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA);
+        } else {
+            availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);
+            availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
+        }
     }
     if (!availableCapabilities.empty()) {
         UPDATE(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, availableCapabilities.data(),
@@ -356,9 +380,10 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     UPDATE(ANDROID_CONTROL_AWB_AVAILABLE_MODES, &awbAvailableMode, 1);
 
     const bool flash = hasFlash();
-    const uint8_t aeModes[] = {ANDROID_CONTROL_AE_MODE_ON, ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH,
+    const uint8_t aeModes[] = {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON,
+                               ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH,
                                ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH};
-    UPDATE(ANDROID_CONTROL_AE_AVAILABLE_MODES, aeModes, flash ? ARRAY_SIZE(aeModes) : 1);
+    UPDATE(ANDROID_CONTROL_AE_AVAILABLE_MODES, aeModes, flash ? ARRAY_SIZE(aeModes) : 2);
 
     const uint8_t availableFffect = ANDROID_CONTROL_EFFECT_MODE_OFF;
     UPDATE(ANDROID_CONTROL_AVAILABLE_EFFECTS, &availableFffect, 1);
@@ -412,7 +437,16 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
 
     const camss::Optics lens = camss::optics(mCfg.cameraIdOffset);
-    UPDATE(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &lens.focalMm, 1);
+    if (mCfg.isLogicalRear) {
+        const float focalLengths[] = {1.35f, 1.81f, 4.71f};
+        UPDATE(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, focalLengths, ARRAY_SIZE(focalLengths));
+        const uint8_t physIds[] = {'0', '\0', '2', '\0', '3', '\0'};
+        UPDATE(ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, physIds, ARRAY_SIZE(physIds));
+        const uint8_t syncType = ANDROID_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_APPROXIMATE;
+        UPDATE(ANDROID_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE, &syncType, 1);
+    } else {
+        UPDATE(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &lens.focalMm, 1);
+    }
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_APERTURES, &lens.aperture, 1);
     const float physicalSize[] = {lens.widthMm, lens.heightMm};
     UPDATE(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, physicalSize, ARRAY_SIZE(physicalSize));
@@ -438,7 +472,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     // is not supported. Stalling stream is JPEG. Non-stalling streams are
     // YUV_420_888 or YV12.
     const int32_t requestMaxNumOutputStreams[] = {
-            /*RAW*/ 0,
+            /*RAW*/ ExternalCameraDeviceSession::kMaxRawStream,
             /*Processed*/ ExternalCameraDeviceSession::kMaxProcessedStream,
             /*Stall*/ ExternalCameraDeviceSession::kMaxStallStream};
     UPDATE(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, requestMaxNumOutputStreams,
@@ -453,7 +487,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const float scalerAvailableMaxDigitalZoom[] = {camss::optics(mCfg.cameraIdOffset).maxZoom};
     UPDATE(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, scalerAvailableMaxDigitalZoom,
            ARRAY_SIZE(scalerAvailableMaxDigitalZoom));
-    const float zoomRatioRange[] = {1.0f, scalerAvailableMaxDigitalZoom[0]};
+    const float zoomRatioRange[] = {mCfg.isLogicalRear ? mCfg.minZoom : 1.0f, scalerAvailableMaxDigitalZoom[0]};
     UPDATE(ANDROID_CONTROL_ZOOM_RATIO_RANGE, zoomRatioRange, ARRAY_SIZE(zoomRatioRange));
 
     const uint8_t croppingType = ANDROID_SCALER_CROPPING_TYPE_CENTER_ONLY;
@@ -499,14 +533,51 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const uint8_t sensorReadoutTimestamp = ANDROID_SENSOR_READOUT_TIMESTAMP_NOT_SUPPORTED;
     UPDATE(ANDROID_SENSOR_READOUT_TIMESTAMP, &sensorReadoutTimestamp, 1);
 
-    /* Other sensor/RAW related keys:
-     * android.sensor.info.colorFilterArrangement -> no need if we don't do RAW
-     * android.sensor.info.physicalSize           -> not available
-     * android.sensor.info.whiteLevel             -> not available/not needed
-     * android.sensor.info.lensShadingApplied     -> not needed
-     * android.sensor.info.preCorrectionActiveArraySize -> not available/not needed
-     * android.sensor.blackLevelPattern           -> not available/not needed
-     */
+    // RAW16 / DNG and manual sensor metadata derived directly from active sensor mode & driver limits.
+    const int sensorId = mCfg.cameraIdOffset;
+    const auto& rawMode = camss::mode(sensorId);
+    const auto timing = camss::OmniExposure::timingForSensor(sensorId);
+    uint8_t cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB;
+    switch (rawMode.pattern) {
+        case RAW10_RGGB: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB; break;
+        case RAW10_GRBG: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG; break;
+        case RAW10_GBRG: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG; break;
+        case RAW10_BGGR: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR; break;
+    }
+    UPDATE(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, &cfa, 1);
+
+    const int32_t whiteLevel = 1023;
+    UPDATE(ANDROID_SENSOR_INFO_WHITE_LEVEL, &whiteLevel, 1);
+
+    const int32_t blackPattern[] = {rawMode.black, rawMode.black, rawMode.black, rawMode.black};
+    UPDATE(ANDROID_SENSOR_BLACK_LEVEL_PATTERN, blackPattern, ARRAY_SIZE(blackPattern));
+
+    const uint8_t lensShadingApplied = ANDROID_SENSOR_INFO_LENS_SHADING_APPLIED_FALSE;
+    UPDATE(ANDROID_SENSOR_INFO_LENS_SHADING_APPLIED, &lensShadingApplied, 1);
+
+    const uint8_t refIlluminant = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65;
+    UPDATE(ANDROID_SENSOR_REFERENCE_ILLUMINANT1, &refIlluminant, 1);
+
+    const camera_metadata_rational_t identity3x3[] = {
+            {1, 1}, {0, 1}, {0, 1},
+            {0, 1}, {1, 1}, {0, 1},
+            {0, 1}, {0, 1}, {1, 1},
+    };
+    UPDATE(ANDROID_SENSOR_COLOR_TRANSFORM1, identity3x3, ARRAY_SIZE(identity3x3));
+    UPDATE(ANDROID_SENSOR_CALIBRATION_TRANSFORM1, identity3x3, ARRAY_SIZE(identity3x3));
+    UPDATE(ANDROID_SENSOR_FORWARD_MATRIX1, identity3x3, ARRAY_SIZE(identity3x3));
+
+    const int64_t exposureRange[] = {
+            static_cast<int64_t>(timing.minLines) * timing.lineNs,
+            static_cast<int64_t>(timing.maxLines) * timing.lineNs,
+    };
+    UPDATE(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, exposureRange, ARRAY_SIZE(exposureRange));
+
+    const int32_t minIso = camss::OmniExposure::gainCodeToIso(sensorId, timing.drvMinGain);
+    const int32_t maxIso = camss::OmniExposure::gainCodeToIso(sensorId, timing.drvMaxGain);
+    const int32_t sensitivityRange[] = {minIso, maxIso};
+    UPDATE(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, sensitivityRange, ARRAY_SIZE(sensitivityRange));
+    UPDATE(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY, &maxIso, 1);
 
     std::vector<int32_t> availableRequestKeys = {ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
                                             ANDROID_CONTROL_AE_ANTIBANDING_MODE,
@@ -533,11 +604,17 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
                                             ANDROID_NOISE_REDUCTION_MODE,
                                             ANDROID_SCALER_CROP_REGION,
                                             ANDROID_CONTROL_ZOOM_RATIO,
+                                            ANDROID_SENSOR_EXPOSURE_TIME,
+                                            ANDROID_SENSOR_FRAME_DURATION,
+                                            ANDROID_SENSOR_SENSITIVITY,
                                             ANDROID_SENSOR_TEST_PATTERN_MODE,
                                             ANDROID_STATISTICS_FACE_DETECT_MODE,
-                                            ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE};
-    if (camss::hasFocusLens(mCfg.cameraIdOffset))
+                                            ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE,
+                                            ANDROID_STATISTICS_LENS_SHADING_MAP_MODE};
+    if (camss::hasFocusLens(mCfg.cameraIdOffset)) {
         availableRequestKeys.push_back(ANDROID_CONTROL_AF_REGIONS);
+        availableRequestKeys.push_back(ANDROID_LENS_FOCUS_DISTANCE);
+    }
     UPDATE(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, availableRequestKeys.data(),
            availableRequestKeys.size());
 
@@ -573,6 +650,14 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
                                            ANDROID_CONTROL_ZOOM_RATIO,
                                            ANDROID_LENS_FOCAL_LENGTH,
                                            ANDROID_LENS_APERTURE,
+                                           ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL,
+                                           ANDROID_SENSOR_DYNAMIC_WHITE_LEVEL,
+                                           ANDROID_SENSOR_EXPOSURE_TIME,
+                                           ANDROID_SENSOR_FRAME_DURATION,
+                                           ANDROID_SENSOR_GREEN_SPLIT,
+                                           ANDROID_SENSOR_NEUTRAL_COLOR_POINT,
+                                           ANDROID_SENSOR_ROLLING_SHUTTER_SKEW,
+                                           ANDROID_SENSOR_SENSITIVITY,
                                            ANDROID_SENSOR_TIMESTAMP,
                                            ANDROID_STATISTICS_FACE_DETECT_MODE,
                                            ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE,
@@ -582,10 +667,16 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     availableResultKeys.push_back(ANDROID_LENS_FOCUS_DISTANCE);
     if (camss::hasFocusLens(mCfg.cameraIdOffset))
         availableResultKeys.push_back(ANDROID_CONTROL_AF_REGIONS);
+    if (mCfg.isLogicalRear)
+        availableResultKeys.push_back(ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
     UPDATE(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, availableResultKeys.data(),
            availableResultKeys.size());
 
     std::vector<int32_t> characteristicsKeys = AVAILABLE_CHARACTERISTICS_KEYS;
+    if (mCfg.isLogicalRear) {
+        characteristicsKeys.push_back(ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS);
+        characteristicsKeys.push_back(ANDROID_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE);
+    }
     if (flash) {
         characteristicsKeys.push_back(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
         characteristicsKeys.push_back(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL);
@@ -630,8 +721,8 @@ status_t ExternalCameraDevice::initCameraControlsCharsKeys(
     const uint8_t availableSceneMode = ANDROID_CONTROL_SCENE_MODE_DISABLED;
     UPDATE(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, &availableSceneMode, 1);
 
-    // TODO: V4L2_CID_3A_LOCK
-    const uint8_t aeLockAvailable = ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE;
+    // Software AE lock is honored directly in Route::process().
+    const uint8_t aeLockAvailable = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
     UPDATE(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &aeLockAvailable, 1);
     const uint8_t awbLockAvailable = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
     UPDATE(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awbLockAvailable, 1);
@@ -777,9 +868,11 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
     }
 
     if (fourcc != V4L2_PIX_FMT_Z16) {
+        const auto& sensorMode = camss::mode(mCfg.cameraIdOffset);
+        const auto timing = camss::OmniExposure::timingForSensor(mCfg.cameraIdOffset);
         // JPEG only: the full sensor mode, demosaiced from RAW on capture.
         unsigned jw, jh;
-        camss::fullJpegSize(camss::mode(mCfg.cameraIdOffset), &jw, &jh);
+        camss::fullJpegSize(sensorMode, &jw, &jh);
         const int32_t fw = static_cast<int32_t>(jw), fh = static_cast<int32_t>(jh);
         streamConfigurations.insert(streamConfigurations.end(),
                                     {HAL_PIXEL_FORMAT_BLOB, fw, fh, streamConfigTag});
@@ -787,6 +880,19 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
                                  {HAL_PIXEL_FORMAT_BLOB, fw, fh, 1000000000LL / 30});
         stallDurations.insert(stallDurations.end(),
                               {HAL_PIXEL_FORMAT_BLOB, fw, fh, 1000000000LL});
+        if (!mCfg.isLogicalRear) {
+            // RAW16: exact full sensor mode unpacked directly from V4L2 MIPI RAW10.
+            const int32_t rw = static_cast<int32_t>(sensorMode.width);
+            const int32_t rh = static_cast<int32_t>(sensorMode.height);
+            const int64_t rawMinDur = std::max<int64_t>(
+                    1000000000LL / 30, static_cast<int64_t>(timing.defaultVts) * timing.lineNs);
+            streamConfigurations.insert(streamConfigurations.end(),
+                                        {HAL_PIXEL_FORMAT_RAW16, rw, rh, streamConfigTag});
+            minFrameDurations.insert(minFrameDurations.end(),
+                                     {HAL_PIXEL_FORMAT_RAW16, rw, rh, rawMinDur});
+            stallDurations.insert(stallDurations.end(),
+                                  {HAL_PIXEL_FORMAT_RAW16, rw, rh, 0});
+        }
     }
 
     UPDATE(streamConfigurationKey, streamConfigurations.data(), streamConfigurations.size());

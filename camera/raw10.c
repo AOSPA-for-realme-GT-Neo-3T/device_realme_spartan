@@ -518,3 +518,31 @@ bool raw10_full_finish(const struct raw10_isp *isp, size_t width, size_t height,
            raw10_full_luma_rows(isp, width, height, 0, y, scratch, 0, height) &&
            raw10_full_luma_rows(isp, width, height, 1, scratch, y, 0, height);
 }
+
+bool raw10_unpack_raw16(const uint8_t *raw, size_t raw_size, size_t stride,
+                        size_t width, size_t height,
+                        uint16_t *dst, size_t dst_size_bytes,
+                        size_t dst_stride_bytes)
+{
+    if (!raw || !dst || !width || !height || (width & 3u) ||
+        width / 4 > SIZE_MAX / 5 || width > SIZE_MAX / 2 ||
+        (dst_stride_bytes & 1u) ||
+        !fits(raw_size, stride, width / 4 * 5, height) ||
+        !fits(dst_size_bytes, dst_stride_bytes, width * 2, height))
+        return false;
+
+    const size_t groups = width / 4;
+    uint8_t *dst_bytes = (uint8_t *)dst;
+    for (size_t row = 0; row < height; ++row) {
+        const uint8_t *src = raw + row * stride;
+        uint16_t *out = (uint16_t *)(dst_bytes + row * dst_stride_bytes);
+        for (size_t g = 0; g < groups; ++g, src += 5, out += 4) {
+            const uint8_t lo = src[4];
+            out[0] = (uint16_t)(((unsigned)src[0] << 2) | (lo & 3u));
+            out[1] = (uint16_t)(((unsigned)src[1] << 2) | ((lo >> 2) & 3u));
+            out[2] = (uint16_t)(((unsigned)src[2] << 2) | ((lo >> 4) & 3u));
+            out[3] = (uint16_t)(((unsigned)src[3] << 2) | ((lo >> 6) & 3u));
+        }
+    }
+    return true;
+}
