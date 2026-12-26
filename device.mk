@@ -78,6 +78,8 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
     ro.vendor.v4l2_codec2.decoder.supported.vp9=true \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=8 \
+    ro.vendor.v4l2_codec2.encoder.supported.h264=true \
+    ro.vendor.v4l2_codec2.encode_concurrent_instances=8 \
     debug.stagefright.c2-poolmask=0x1f70000
 
 # Inherit from mainline/qcom-common
@@ -277,12 +279,19 @@ endif
 PRODUCT_PACKAGES += \
     SpartanApertureOverlay \
     android.hardware.camera.provider-service.spartan \
+    spartan_media_profiles.xml \
     spartan-mcfg-reader
 
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml \
     frameworks/native/data/etc/android.hardware.camera.flash-autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.flash-autofocus.xml \
-    frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml
+    frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml \
+    frameworks/native/data/etc/android.hardware.camera.autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.autofocus.xml \
+    frameworks/native/data/etc/android.hardware.camera.manual_sensor.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.manual_sensor.xml \
+    frameworks/native/data/etc/android.hardware.camera.raw.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.raw.xml \
+    $(DEVICE_PATH)/camera/config/camera_unit_config:$(TARGET_COPY_OUT_ODM)/etc/camera/config/camera_unit_config \
+    $(DEVICE_PATH)/camera/config/oplus_camera_config:$(TARGET_COPY_OUT_ODM)/etc/camera/config/oplus_camera_config \
+    $(DEVICE_PATH)/camera/config/oplus_camera_algo_switch_config:$(TARGET_COPY_OUT_ODM)/etc/camera/config/oplus_camera_algo_switch_config
 
 # Generic IMS / VoWiFi stack (CarrierSettings, ImsStack, Iwlan, QNS)
 $(call inherit-product, hardware/lineage/generic-ims/ims.mk)
@@ -316,3 +325,7 @@ PRODUCT_PACKAGES += \
     libsensors_udfps
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.sensors.backends=libssc,iio,udfps
+
+# Point MediaProfiles to RMX3371 camera profiles without modifying shared qcom-common.
+PRODUCT_VENDOR_PROPERTIES += \
+    media.settings.xml=/vendor/etc/media_profiles_spartan.xml

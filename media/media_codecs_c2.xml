@@ -39,4 +39,16 @@
             <Feature name="adaptive-playback" />
         </MediaCodec>
     </Decoders>
+    <Encoders>
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc">
+            <Limit name="size" min="128x128" max="4096x4096" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" min="64" max="2211840" />
+            <Limit name="bitrate" range="32000-50000000" />
+            <Limit name="concurrent-instances" max="8" />
+            <Limit name="performance-point-1920x1080" value="60" />
+            <Limit name="performance-point-3840x2160" value="30" />
+        </MediaCodec>
+    </Encoders>
 </MediaCodecs>
