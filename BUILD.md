@@ -41,7 +41,7 @@ These change the ROM itself, because nothing in our own repositories can do the 
 | bootable/recovery | AOSPA | Its recovery draws with Qualcomm's DRM code, which needs plane properties that only Qualcomm's downstream display driver has. On this kernel recovery and the offline charging screen would crash. The patch puts the AOSP files back. |
 | frameworks/base | AOSPA | Its dim layer for optical fingerprint sensors is removed without a check whether it was ever shown. SystemUI crashed after unlocking with the password. The second patch keeps notifications on the lock screen above the texts, which our overlay places above the fingerprint icon. The third shows the light for the sensor and the dim layer around it in one frame. Before, the whole screen flashed at every touch. |
 | external/drm_hwcomposer-upstream | both | LineageOS's display service, for the mainline display driver. It composed every screen with an SD video (BT.601) on it with the GPU, because the UI is BT.709. The primaries are almost the same, and the kernel converts each video with its own matrix. The second patch switches the panel's high brightness mode with the frame of the fingerprint light, through the kernel's CRTC property `panel_hbm`. |
-| external/v4l2_codec2 | both | LineageOS's Codec2 service for the video block. Apps that read the pictures need the AIDL buffer pool, small input buffers must be allowed, Qualcomm's firmware only decodes HEVC when the headers come with the first picture, and seeking must not mix up old and new buffers. Two patches keep the service alive when an app dies in the middle of a video and when several apps create the first decoder at once. |
+| external/v4l2_codec2 | both | LineageOS's Codec2 service for the video block. Apps that read the pictures need the AIDL buffer pool, small input buffers must be allowed, Qualcomm's firmware only decodes HEVC when the headers come with the first picture, and seeking must not mix up old and new buffers. Two patches keep the service alive when an app dies in the middle of a video and when several apps create the first decoder at once. The last four are for recording: H.264 level 5.2, an HEVC encoder, CABAC, and coherent output buffers. |
 
 **A `repo sync` drops them.** Apply them again after every sync:
 
@@ -114,9 +114,10 @@ What to know about AOSPA:
 ## Hardware video
 
 - H.264, HEVC and VP9 are decoded on the video block (kernel driver `iris`, service
-  `external/v4l2_codec2`). VP8, AV1, 10-bit video and recording use Android's software codecs.
-- The decoders are listed twice, in `media/media_codecs_c2.xml` and as
-  `ro.vendor.v4l2_codec2.decoder.supported.*` in `device.mk`. Keep both lists the same.
+  `external/v4l2_codec2`). VP8, AV1 and 10-bit video use Android's software codecs.
+- H.264 and HEVC are recorded on it as well, up to 2160p.
+- The codecs are listed twice, in `media/media_codecs_c2.xml` and as
+  `ro.vendor.v4l2_codec2.*.supported.*` in `device.mk`. Keep both lists the same.
 - The kernel branch has fixes for `iris` that are not upstream: look at the commits that
   start with "media: iris".
 - When the video service crashes, init only says "received SIGSYS": its seccomp policy stops

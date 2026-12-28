@@ -23,14 +23,15 @@ TARGET_KERNEL_MIXED_MODE := false
 
 # Platform patches (patches/), which a repo sync drops. Stop here rather than build a ROM
 # that crash-loops (ClatCoordinator, every ROM), has no recovery (minui, AOSPA), whose video
-# decoders fail (v4l2_codec2, every ROM) or that needs the GPU for SD video (drm_hwcomposer).
+# codecs fail (v4l2_codec2, every ROM) or that needs the GPU for SD video (drm_hwcomposer).
 SPARTAN_UNPATCHED := $(shell grep -l -e 'ALOGF..context of' -e primary_smart_plane_id \
     packages/modules/Connectivity/service/jni/com_android_server_connectivity_ClatCoordinator.cpp \
     bootable/recovery/minui/graphics_drm.cpp) \
     $(shell grep -L -e AidlBufferPoolData -e reuseVideoFrame -e dropReference -e no_buffers -e 'BT[.]601' -e 'Layers without a buffer' \
+    -e kHEVCEncoder \
     external/v4l2_codec2/components/VideoFramePool.cpp external/v4l2_codec2/v4l2/V4L2Decoder.cpp \
     external/v4l2_codec2/components/DecodeComponent.cpp \
-    external/v4l2_codec2/v4l2/V4L2DevicePoller.cpp \
+    external/v4l2_codec2/v4l2/V4L2DevicePoller.cpp external/v4l2_codec2/v4l2/V4L2ComponentCommon.cpp \
     external/drm_hwcomposer-upstream/hwc3/ComposerClientUtils.cpp \
     external/drm_hwcomposer-upstream/compositor/CompositionPlanner.h)
 ifneq ($(strip $(SPARTAN_UNPATCHED)),)
@@ -79,6 +80,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.vp9=true \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=8 \
     ro.vendor.v4l2_codec2.encoder.supported.h264=true \
+    ro.vendor.v4l2_codec2.encoder.supported.hevc=true \
     ro.vendor.v4l2_codec2.encode_concurrent_instances=8 \
     debug.stagefright.c2-poolmask=0x1f70000
 
