@@ -1,60 +1,159 @@
 // SPDX-License-Identifier: Apache-2.0
 // RAW10 -> half-size preview and full-resolution still YUV 4:2:0 on the GPU.
 // Every pass matches raw10.c byte-for-byte.
-// Compile:
+// Compile (glslangValidator is in prebuilts/mesa-build-dep/bin of the tree):
 //   glslangValidator -V --target-env vulkan1.1 --vn kGpuIspSpv -o gpu_isp_spv.h gpu_isp.comp
 #version 450
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 64, local_size_y = 4) in;
 
-layout(std430, set = 0, binding = 0) restrict readonly buffer RawBuf { uint raw[]; };
-layout(std430, set = 0, binding = 1) restrict writeonly buffer WorkBuf { uint work[]; };
-layout(std430, set = 0, binding = 2) restrict writeonly buffer OutBuf { uint outw[]; };
-layout(std430, set = 0, binding = 3) restrict readonly buffer LutBuf { uint lut[]; };
-layout(std430, set = 0, binding = 4) restrict readonly buffer SrcBuf { uint src[]; };
+// Each pass is a pipeline of its own: 0 preview demosaic, 1 chroma smooth,
+// 2 luma denoise, 3 luma sharpen, 4 full MHC demosaic, 5 chroma denoise. In one
+// pipeline the largest pass would set the registers, and so the number of
+// threads, of all.
+layout(constant_id = 0) const int kPass = 0;
+
+// 16 bytes at a time, and read as texel buffers: the Adreno 650 is limited by
+// the number of buffer accesses, and has a cache and more units for texels.
+layout(set = 0, binding = 0) uniform usamplerBuffer rawTex;
+layout(std430, set = 0, binding = 1) restrict writeonly buffer WorkBuf { uvec4 work[]; };
+layout(std430, set = 0, binding = 2) restrict writeonly buffer OutBuf { uvec4 outw[]; };
+// Tables, in a uniform buffer because the GPU keeps those in its registers: the tone curve (1408 bytes), the shading grid (17 x 13
+// nodes of R | G << 16, B) and the grid steps of a block along x and y, Q16.
+layout(std140, set = 0, binding = 3) uniform LutBuf { uvec4 lut[199]; };
+layout(set = 0, binding = 4) uniform usamplerBuffer srcTex;
 
 layout(push_constant) uniform Params {
-    int pass;          // 0 preview demosaic, 1 chroma smooth, 2 luma denoise, 3 luma sharpen, 4 full MHC demosaic
     int rawW, rawH, rawStride;
     int diag;          // green at (0,0): GBRG, GRBG
     int swapRB;        // red on the even row: RGGB, GRBG
-    int identity;      // CCM is identity
+    int black;         // black level, RAW codes
     int sat;           // chroma gain, Q8
     int ccm[9];        // Q8, row-major
-    int thresh;        // luma denoise threshold (full-range codes)
+    int wb[3];         // RAW codes above black to 12-bit linear light, Q8
+    int stride;        // denoise passes: distance of the neighbours, in samples
+    int thresh;        // denoise passes: threshold (full-range codes)
     int gain;          // luma sharpen gain, Q8
     int yPitch, cPitch;
     int srcY, dstY, dstYOut;
     int srcC, dstC, dstCOut;
     int full;          // 0: preview (rawW/2 x rawH/2), 1: full-res (rawW x rawH)
+    int quad;          // Quad Bayer: the two middle rows and columns of 4x4 pixels exchanged
 } p;
 
-shared uint sLut[768];
+uvec4 raw(int i) { return texelFetch(rawTex, i); }
+uvec4 src(int i) { return texelFetch(srcTex, i); }
+
+const int kGrid = 352;
+uint table(int i) { return lut[i >> 2][i & 3]; }
 
 int clamp8(int v) { return clamp(v, 0, 255); }
 int clamp10(int v) { return clamp(v, 0, 1023); }
-int byteOf(uint w, int k) { return int((w >> uint(8 * k)) & 0xffu); }
-int lutByte(int i) { return int((sLut[i >> 2] >> uint((i & 3) * 8)) & 0xffu); }
+ivec4 bytesOf(uint w) {
+    return ivec4(w & 0xffu, (w >> 8) & 0xffu, (w >> 16) & 0xffu, w >> 24);
+}
+uint wordOf(ivec4 b) {
+    return uint(b.x) | (uint(b.y) << 8) | (uint(b.z) << 16) | (uint(b.w) << 24);
+}
+int lutByte(int i) { return int((table(i >> 2) >> uint((i & 3) * 8)) & 0xffu); }
 
 void put(bool toOut, int byteOff, uint v) {
-    if (toOut) outw[byteOff >> 2] = v;
-    else work[byteOff >> 2] = v;
+    const int i = byteOff >> 2;
+    if (toOut) outw[i >> 2][i & 3] = v;
+    else work[i >> 2][i & 3] = v;
+}
+void put4(bool toOut, int byteOff, uvec4 v) {
+    if (toOut) outw[byteOff >> 4] = v;
+    else work[byteOff >> 4] = v;
+}
+
+uvec3 gridNode(int x, int y) {
+    const int i = kGrid + 2 * (y * 17 + x);
+    const uint rg = table(i);
+    return uvec3(rg & 0xffffu, rg >> 16, table(i + 1));
+}
+
+// White balance gains of a block (4x4 RAW pixels in the preview, 2x2 in
+// full-size frames) with its lens shading correction.
+uvec3 blockGains(int bx, int by) {
+    const int stepX = int(lut[198].z), stepY = int(lut[198].w);
+    const int px = bx * stepX + (stepX >> 1), py = by * stepY + (stepY >> 1);
+    const int ix = px >> 16, iy = py >> 16;
+    const uint fx = uint(px >> 8) & 255u, fy = uint(py >> 8) & 255u;
+    const uvec3 top = gridNode(ix, iy) * (256u - fx) + gridNode(ix + 1, iy) * fx;
+    const uvec3 bot = gridNode(ix, iy + 1) * (256u - fx) + gridNode(ix + 1, iy + 1) * fx;
+    const uvec3 shade = (top * (256u - fy) + bot * fy + 32768u) >> 16;
+    const uvec3 wb = uvec3(uint(p.wb[0]), uint(p.wb[1]), uint(p.wb[2]));
+    return min((wb * shade + 512u) >> 10, uvec3(2097151u));
+}
+
+mat3 ccmRows() {  // column i is row i of the matrix
+    return mat3(float(p.ccm[0]), float(p.ccm[1]), float(p.ccm[2]),
+                float(p.ccm[3]), float(p.ccm[4]), float(p.ccm[5]),
+                float(p.ccm[6]), float(p.ccm[7]), float(p.ccm[8]));
+}
+
+int toneOf(float linear) {
+    const int v = int(linear);
+    return lutByte(v < 512 ? v : 512 + ((v - 512) >> 2));
+}
+
+// RAW10 to display RGB: black level and gains, the matrix in linear light, the
+// tone curve. The matrix runs in floats: all its terms and sums are integers
+// below 2^24, so it gives the CPU path's integers exactly.
+ivec3 colour(ivec3 raw10, uvec3 k, mat3 m) {
+    const uvec3 lin = min((uvec3(max(raw10 - p.black, 0)) * k + 128u) >> 8, uvec3(4095u));
+    const vec3 rgb = vec3(lin) * m;
+    const vec3 o = clamp(floor((rgb + 128.0) * 0.00390625), 0.0, 4095.0);
+    return ivec3(toneOf(o.r), toneOf(o.g), toneOf(o.b));
+}
+
+// The same for one pixel of each of four blocks; k: the blocks' gains.
+void colour4(ivec4 r10, ivec4 g10, ivec4 b10, uvec4 kr, uvec4 kg, uvec4 kb, out ivec4 r,
+             out ivec4 g, out ivec4 b) {
+    const vec4 lr = vec4(min((uvec4(max(r10 - p.black, 0)) * kr + 128u) >> 8, uvec4(4095u)));
+    const vec4 lg = vec4(min((uvec4(max(g10 - p.black, 0)) * kg + 128u) >> 8, uvec4(4095u)));
+    const vec4 lb = vec4(min((uvec4(max(b10 - p.black, 0)) * kb + 128u) >> 8, uvec4(4095u)));
+    const vec4 a = clamp(floor((lr * float(p.ccm[0]) + lg * float(p.ccm[1]) +
+                                lb * float(p.ccm[2]) + 128.0) * 0.00390625), 0.0, 4095.0);
+    const vec4 c = clamp(floor((lr * float(p.ccm[3]) + lg * float(p.ccm[4]) +
+                                lb * float(p.ccm[5]) + 128.0) * 0.00390625), 0.0, 4095.0);
+    const vec4 d = clamp(floor((lr * float(p.ccm[6]) + lg * float(p.ccm[7]) +
+                                lb * float(p.ccm[8]) + 128.0) * 0.00390625), 0.0, 4095.0);
+    r = ivec4(toneOf(a.x), toneOf(a.y), toneOf(a.z), toneOf(a.w));
+    g = ivec4(toneOf(c.x), toneOf(c.y), toneOf(c.z), toneOf(c.w));
+    b = ivec4(toneOf(d.x), toneOf(d.y), toneOf(d.z), toneOf(d.w));
 }
 
 int roundShift(int n, int h, int k) {
     const int q = (abs(n) + h) >> k;
     return n < 0 ? -q : q;
 }
-
-void loadGroups(int base, int nb, out uint w[5]) {
-    for (int j = 0; j < 5; ++j) w[j] = j * 4 < nb * 5 ? raw[base + j] : 0u;
+ivec4 roundShift4(ivec4 n, int h, int k) {
+    const ivec4 q = (abs(n) + h) >> k;
+    return mix(q, -q, lessThan(n, ivec4(0)));
 }
 
-int sampleOf(uint w[5], int k, int i) {
-    const int o = 5 * k + i, lo = 5 * k + 4;
-    const uint hb = (w[o >> 2] >> uint((o & 3) * 8)) & 0xffu;
-    const uint lb = (w[lo >> 2] >> uint((lo & 3) * 8)) & 0xffu;
-    return int((hb << 2) | ((lb >> uint(2 * i)) & 3u));
+// Four RAW10 groups of 5 bytes from word i on: the high bytes of the four
+// pixels of each, and the byte with their low bits.
+void loadGroups(int i, out uvec4 high, out uvec4 low) {
+    const int last = textureSize(rawTex) - 1;
+    const uvec4 a = raw(min(i >> 2, last)), b = raw(min((i + 4) >> 2, last));
+    uvec4 w;
+    uint e;
+    switch (i & 3) {
+        case 0: w = a; e = b.x; break;
+        case 1: w = uvec4(a.yzw, b.x); e = b.y; break;
+        case 2: w = uvec4(a.zw, b.xy); e = b.z; break;
+        default: w = uvec4(a.w, b.xyz); e = b.w; break;
+    }
+    high = uvec4(w.x, (w.y >> 8) | (w.z << 24), (w.z >> 16) | (w.w << 16), (w.w >> 24) | (e << 8));
+    low = uvec4(w.y & 0xffu, (w.z >> 8) & 0xffu, (w.w >> 16) & 0xffu, e >> 24);
+}
+
+// Pixel x of each group.
+ivec4 pixelOf(uvec4 high, uvec4 low, int x) {
+    return ivec4((((high >> uint(8 * x)) & 0xffu) << 2) | ((low >> uint(2 * x)) & 3u));
 }
 
 int mirrorIdx(int i, int n) {
@@ -64,12 +163,15 @@ int mirrorIdx(int i, int n) {
 }
 
 int rawByteAt(int byteOff) {
-    return int((raw[byteOff >> 2] >> uint((byteOff & 3) * 8)) & 0xffu);
+    return int((raw(byteOff >> 4)[(byteOff >> 2) & 3] >> uint((byteOff & 3) * 8)) & 0xffu);
 }
 
+// raw10_place() in raw10.h
+int place(int i) { return p.quad != 0 && (((i >> 1) ^ i) & 1) != 0 ? i ^ 3 : i; }
+
 int rawSample(int x, int y) {
-    const int mx = mirrorIdx(x, p.rawW);
-    const int my = mirrorIdx(y, p.rawH);
+    const int mx = place(mirrorIdx(x, p.rawW));
+    const int my = place(mirrorIdx(y, p.rawH));
     const int g = my * p.rawStride + (mx >> 2) * 5;
     const int i = mx & 3;
     return (rawByteAt(g + i) << 2) | ((rawByteAt(g + 4) >> uint(2 * i)) & 3);
@@ -87,76 +189,69 @@ int bayerType(int x, int y) {
     }
 }
 
+uint firstBytes(int n) { return n >= 4 ? 0xffffffffu : n <= 0 ? 0u : (1u << uint(8 * n)) - 1u; }
+
+// One invocation: 4 horizontally adjacent 4x4 RAW blocks = 8x2 luma, 4 Cb, 4 Cr.
 void demosaic() {
-    for (uint i = gl_LocalInvocationIndex; i < 768u; i += gl_WorkGroupSize.x) sLut[i] = lut[i];
-    barrier();
     const int cw = p.rawW / 4, ch = p.rawH / 4;
     const int gx = int(gl_GlobalInvocationID.x), by = int(gl_GlobalInvocationID.y);
     if (gx * 4 >= cw || by >= ch) return;
     const int nb = min(4, cw - 4 * gx);
+    uvec4 kr, kg, kb;
+    for (int k = 0; k < 4; ++k) {
+        const uvec3 g = blockGains(min(4 * gx + k, cw - 1), by);
+        kr[k] = g.x;
+        kg[k] = g.y;
+        kb[k] = g.z;
+    }
     uint yw[4] = uint[4](0u, 0u, 0u, 0u);
     ivec4 rs = ivec4(0), gs = ivec4(0), bs = ivec4(0);
-    for (int dy = 0; dy < 4; dy += 2) {
-        const int base = ((4 * by + dy) * p.rawStride + 20 * gx) >> 2;
-        uint A[5], B[5];
-        loadGroups(base, nb, A);
-        loadGroups(base + (p.rawStride >> 2), nb, B);
-        for (int k = 0; k < 4; ++k) {
-            for (int dx = 0; dx < 4; dx += 2) {
-                const int i = dx + p.diag, j = i ^ 1;
-                const int c0 = sampleOf(B, k, j), c1 = sampleOf(A, k, i);
-                const int g10 = (sampleOf(A, k, j) + sampleOf(B, k, i) + 1) >> 1;
-                const int r10 = p.swapRB != 0 ? c1 : c0;
-                const int b10 = p.swapRB != 0 ? c0 : c1;
-                const int r0 = lutByte(r10), g0 = lutByte(1024 + g10), b0 = lutByte(2048 + b10);
-                int r = r0, g = g0, b = b0;
-                if (p.identity == 0) {
-                    r = clamp8((p.ccm[0] * r0 + p.ccm[1] * g0 + p.ccm[2] * b0 + 128) >> 8);
-                    g = clamp8((p.ccm[3] * r0 + p.ccm[4] * g0 + p.ccm[5] * b0 + 128) >> 8);
-                    b = clamp8((p.ccm[6] * r0 + p.ccm[7] * g0 + p.ccm[8] * b0 + 128) >> 8);
-                }
-                const uint luma = uint((77 * r + 150 * g + 29 * b + 128) >> 8);
-                const int xb = 2 * k + dx / 2;
-                if (k < nb) yw[dy + xb / 4] |= luma << uint((xb & 3) * 8);
-                rs[k] += r;
-                gs[k] += g;
-                bs[k] += b;
-            }
+    for (int dy = 0; dy < 2; ++dy) {
+        const int base = ((4 * by + place(2 * dy)) * p.rawStride + 20 * gx) >> 2;
+        uvec4 ah, al, bh, bl;
+        loadGroups(base, ah, al);
+        loadGroups(((4 * by + place(2 * dy + 1)) * p.rawStride + 20 * gx) >> 2, bh, bl);
+        for (int dx = 0; dx < 2; ++dx) {
+            const int x0 = place(2 * dx), x1 = place(2 * dx + 1);
+            const ivec4 a0 = pixelOf(ah, al, x0), a1 = pixelOf(ah, al, x1);
+            const ivec4 b0 = pixelOf(bh, bl, x0), b1 = pixelOf(bh, bl, x1);
+            const ivec4 c0 = p.diag != 0 ? b0 : b1, c1 = p.diag != 0 ? a1 : a0;
+            const ivec4 g10 = ((p.diag != 0 ? a0 + b1 : a1 + b0) + 1) >> 1;
+            ivec4 r, g, b;
+            colour4(p.swapRB != 0 ? c1 : c0, g10, p.swapRB != 0 ? c0 : c1, kr, kg, kb, r, g, b);
+            const uvec4 luma = uvec4((77 * r + 150 * g + 29 * b + 128) >> 8) << uint(8 * dx);
+            yw[2 * dy] |= luma.x | (luma.y << 16);
+            yw[2 * dy + 1] |= luma.z | (luma.w << 16);
+            rs += r;
+            gs += g;
+            bs += b;
         }
     }
-    uint cbw = 0u, crw = 0u;
-    for (int k = 0; k < 4; ++k) {
-        int cb = roundShift(-43 * rs[k] - 85 * gs[k] + 128 * bs[k], 512, 10);
-        int cr = roundShift(128 * rs[k] - 107 * gs[k] - 21 * bs[k], 512, 10);
-        cb = roundShift(cb * p.sat, 128, 8);
-        cr = roundShift(cr * p.sat, 128, 8);
-        if (k < nb) {
-            cbw |= uint(clamp8(128 + cb)) << uint(8 * k);
-            crw |= uint(clamp8(128 + cr)) << uint(8 * k);
-        }
-    }
+    const ivec4 cb = 128 + roundShift4(roundShift4(-43 * rs - 85 * gs + 128 * bs, 512, 10) * p.sat, 128, 8);
+    const ivec4 cr = 128 + roundShift4(roundShift4(128 * rs - 107 * gs - 21 * bs, 512, 10) * p.sat, 128, 8);
+    const uint m0 = firstBytes(2 * nb), m1 = firstBytes(2 * nb - 4), mc = firstBytes(nb);
     const bool yOut = p.dstYOut != 0, cOut = p.dstCOut != 0;
     const int yo = p.dstY + 2 * by * p.yPitch + 8 * gx;
-    put(yOut, yo, yw[0]);
-    put(yOut, yo + 4, yw[1]);
-    put(yOut, yo + p.yPitch, yw[2]);
-    put(yOut, yo + p.yPitch + 4, yw[3]);
+    put(yOut, yo, yw[0] & m0);
+    put(yOut, yo + 4, yw[1] & m1);
+    put(yOut, yo + p.yPitch, yw[2] & m0);
+    put(yOut, yo + p.yPitch + 4, yw[3] & m1);
     const int co = p.dstC + by * p.cPitch + 4 * gx;
-    put(cOut, co, cbw);
-    put(cOut, co + p.cPitch * ch, crw);
+    put(cOut, co, wordOf(clamp(cb, 0, 255)) & mc);
+    put(cOut, co + p.cPitch * ch, wordOf(clamp(cr, 0, 255)) & mc);
 }
 
 // One invocation: 4 horizontally adjacent 2x2 blocks = 8x2 luma, 4 Cb, 4 Cr.
 void demosaicFull() {
-    for (uint i = gl_LocalInvocationIndex; i < 768u; i += gl_WorkGroupSize.x) sLut[i] = lut[i];
-    barrier();
     const int cw = p.rawW / 2, ch = p.rawH / 2;
     const int gx = int(gl_GlobalInvocationID.x), by = int(gl_GlobalInvocationID.y);
     if (gx * 4 >= cw || by >= ch) return;
     const int nb = min(4, cw - 4 * gx);
     uint yw[4] = uint[4](0u, 0u, 0u, 0u);
     uint cbw = 0u, crw = 0u;
+    const mat3 m = ccmRows();
     for (int k = 0; k < nb; ++k) {
+        const uvec3 gains = blockGains(4 * gx + k, by);
         int rs = 0, gs = 0, bs = 0;
         for (int dy = 0; dy < 2; ++dy) {
             const int y = 2 * by + dy;
@@ -186,19 +281,11 @@ void demosaicFull() {
                     G = c;
                     if (t == 1) { R = h; B = v; } else { B = h; R = v; }
                 }
-                int r0 = lutByte(clamp10(R));
-                int g0 = lutByte(1024 + clamp10(G));
-                int b0 = lutByte(2048 + clamp10(B));
-                if (p.identity == 0) {
-                    const int rr = clamp8((p.ccm[0] * r0 + p.ccm[1] * g0 + p.ccm[2] * b0 + 128) >> 8);
-                    const int gg = clamp8((p.ccm[3] * r0 + p.ccm[4] * g0 + p.ccm[5] * b0 + 128) >> 8);
-                    const int bb = clamp8((p.ccm[6] * r0 + p.ccm[7] * g0 + p.ccm[8] * b0 + 128) >> 8);
-                    r0 = rr; g0 = gg; b0 = bb;
-                }
-                const uint luma = uint((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8);
+                const ivec3 px = colour(ivec3(clamp10(R), clamp10(G), clamp10(B)), gains, m);
+                const uint luma = uint((77 * px.r + 150 * px.g + 29 * px.b + 128) >> 8);
                 const int xb = 2 * k + dx;
                 yw[dy * 2 + (xb >> 2)] |= luma << uint((xb & 3) * 8);
-                rs += r0; gs += g0; bs += b0;
+                rs += px.r; gs += px.g; bs += px.b;
             }
         }
         int cb = roundShift(-43 * rs - 85 * gs + 128 * bs, 512, 10);
@@ -219,42 +306,118 @@ void demosaicFull() {
     put(cOut, co + p.cPitch * ch, crw);
 }
 
-ivec4 smoothRow(int idx, int wx, int words, int n) {
-    const uint m = src[idx];
-    const uint l = wx > 0 ? src[idx - 1] : 0u;
-    const uint r = wx + 1 < words ? src[idx + 1] : 0u;
-    ivec4 o;
-    for (int k = 0; k < 4; ++k) {
-        const int c = 4 * wx + k, center = byteOf(m, k);
-        if (c == 0 || c + 1 >= n) {
-            o[k] = center;
-        } else {
-            const int left = k == 0 ? byteOf(l, 3) : byteOf(m, k - 1);
-            const int right = k == 3 ? byteOf(r, 0) : byteOf(m, k + 1);
-            o[k] = (left + 2 * center + right + 2) >> 2;
-        }
-    }
-    return o;
+// The filters: one invocation makes 16 samples of a row. A row's 16 samples at
+// hand and those on both sides.
+struct Row { uvec4 c, l, r; };
+Row rowAt(int i, int wx, int n) {
+    return Row(src(i), wx > 0 ? src(i - 1) : uvec4(0u), 16 * (wx + 1) < n ? src(i + 1) : uvec4(0u));
+}
+// The samples s to the left and to the right of a row's.
+uvec4 leftOf(Row q, int s) {
+    if (s == 8) return uvec4(q.l.zw, q.c.xy);
+    const uvec4 w = uvec4(q.l.w, q.c.xyz);
+    return s == 4 ? w : (q.c << uint(8 * s)) | (w >> uint(32 - 8 * s));
+}
+uvec4 rightOf(Row q, int s) {
+    if (s == 8) return uvec4(q.c.zw, q.r.xy);
+    const uvec4 w = uvec4(q.c.yzw, q.r.x);
+    return s == 4 ? w : (q.c >> uint(8 * s)) | (w << uint(32 - 8 * s));
+}
+// 0xff for each of the 16 samples from c on that lies in lo..hi-1.
+uvec4 insideOf(int c, int lo, int hi) {
+    if (c >= lo && c + 16 <= hi) return uvec4(0xffffffffu);
+    uvec4 m;
+    for (int k = 0; k < 4; ++k) m[k] = firstBytes(hi - c - 4 * k) & ~firstBytes(lo - c - 4 * k);
+    return m;
+}
+
+const uint kEven = 0x00ff00ffu;
+
+// (a + 2 b + c + 2) / 4 of each byte
+uvec4 smooth3(uvec4 a, uvec4 b, uvec4 c) {
+    const uvec4 e = ((a & kEven) + 2u * (b & kEven) + (c & kEven) + 0x00020002u) >> 2;
+    const uvec4 o = (((a >> 8) & kEven) + 2u * ((b >> 8) & kEven) + ((c >> 8) & kEven) +
+                     0x00020002u) >> 2;
+    return (e & kEven) | ((o & kEven) << 8);
+}
+
+uvec4 smoothRow(int idx, int wx, int n, uvec4 inside) {
+    const Row q = rowAt(idx, wx, n);
+    return (smooth3(leftOf(q, 1), q.c, rightOf(q, 1)) & inside) | (q.c & ~inside);
 }
 
 void chroma() {
     const int cw = p.full != 0 ? p.rawW / 2 : p.rawW / 4;
     const int ch = p.full != 0 ? p.rawH / 2 : p.rawH / 4;
-    const int words = (cw + 3) / 4;
     const int wx = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
     const int z = int(gl_GlobalInvocationID.z);
-    if (wx >= words || r >= ch || z > 1) return;
-    const int pitchW = p.cPitch >> 2;
-    const int idx = (p.srcC >> 2) + z * pitchW * ch + r * pitchW + wx;
-    uint word = src[idx];
+    if (16 * wx >= cw || r >= ch || z > 1) return;
+    const int pitch = p.cPitch >> 4;
+    const int idx = (p.srcC >> 4) + z * pitch * ch + r * pitch + wx;
+    uvec4 v;
     if (cw >= 3 && ch >= 3) {
-        ivec4 v = smoothRow(idx, wx, words, cw);
+        const uvec4 inside = insideOf(16 * wx, 1, cw - 1);
+        v = smoothRow(idx, wx, cw, inside);
         if (r > 0 && r + 1 < ch)
-            v = (smoothRow(idx - pitchW, wx, words, cw) + 2 * v +
-                 smoothRow(idx + pitchW, wx, words, cw) + 2) >> 2;
-        word = uint(v[0]) | (uint(v[1]) << 8) | (uint(v[2]) << 16) | (uint(v[3]) << 24);
+            v = smooth3(smoothRow(idx - pitch, wx, cw, inside), v,
+                        smoothRow(idx + pitch, wx, cw, inside));
+    } else {
+        v = src(idx);
     }
-    put(p.dstCOut != 0, p.dstC + z * p.cPitch * ch + r * p.cPitch + 4 * wx, word);
+    put4(p.dstCOut != 0, p.dstC + z * p.cPitch * ch + r * p.cPitch + 16 * wx, v);
+}
+
+// 65536 / total weight
+const int kRecipC[17] = int[17](0, 0, 0, 0, 16384, 13107, 10923, 9362, 8192,
+                                7282, 6554, 5958, 5461, 5041, 4681, 4369, 4096);
+
+void addNeighbour(uint w, uint valid, ivec4 center, int weight, inout ivec4 sum, inout ivec4 wt) {
+    const ivec4 n = bytesOf(w);
+    const ivec4 use = ivec4(lessThanEqual(abs(n - center), ivec4(p.thresh))) *
+                      (bytesOf(valid) & weight);
+    sum += use * n;
+    wt += use;
+}
+
+// sigma_plane() in raw10.c: averages the eight neighbours p.stride apart that
+// differ little.
+void chromaDenoise() {
+    const int cw = p.full != 0 ? p.rawW / 2 : p.rawW / 4;
+    const int ch = p.full != 0 ? p.rawH / 2 : p.rawH / 4;
+    const int s = p.stride;
+    const int wx = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
+    const int z = int(gl_GlobalInvocationID.z);
+    if (16 * wx >= cw || r >= ch || z > 1) return;
+    const int pitch = p.cPitch >> 4;
+    const int idx = (p.srcC >> 4) + z * pitch * ch + r * pitch + wx;
+    const uvec4 hasL = insideOf(16 * wx, s, cw), hasR = insideOf(16 * wx, 0, cw - s);
+    const uvec4 row = insideOf(16 * wx, 0, cw);
+    const bool up = r >= s, down = r + s < ch;
+    const Row m = rowAt(idx, wx, cw);
+    const Row u = up ? rowAt(idx - s * pitch, wx, cw) : m, d = down ? rowAt(idx + s * pitch, wx, cw) : m;
+    const uvec4 ml = leftOf(m, s), mr = rightOf(m, s), ul = leftOf(u, s), ur = rightOf(u, s);
+    const uvec4 dl = leftOf(d, s), dr = rightOf(d, s);
+    uvec4 v;
+    for (int k = 0; k < 4; ++k) {
+        const ivec4 center = bytesOf(m.c[k]);
+        ivec4 sum = 4 * center, wt = ivec4(4);
+        addNeighbour(ml[k], hasL[k], center, 2, sum, wt);
+        addNeighbour(mr[k], hasR[k], center, 2, sum, wt);
+        if (up) {
+            addNeighbour(u.c[k], row[k], center, 2, sum, wt);
+            addNeighbour(ul[k], hasL[k], center, 1, sum, wt);
+            addNeighbour(ur[k], hasR[k], center, 1, sum, wt);
+        }
+        if (down) {
+            addNeighbour(d.c[k], row[k], center, 2, sum, wt);
+            addNeighbour(dl[k], hasL[k], center, 1, sum, wt);
+            addNeighbour(dr[k], hasR[k], center, 1, sum, wt);
+        }
+        const ivec4 q = ivec4(kRecipC[wt.x], kRecipC[wt.y], kRecipC[wt.z], kRecipC[wt.w]);
+        v[k] = wordOf((sum * q + 32768) >> 16);
+    }
+    put4(p.dstCOut != 0, p.dstC + z * p.cPitch * ch + r * p.cPitch + 16 * wx,
+         (v & row) | (m.c & ~row));  // bytes past the row stay as they were
 }
 
 const int kRecip[7] = int[7](0, 65536, 32768, 21845, 16384, 13107, 10923);
@@ -262,47 +425,49 @@ const int kRecip[7] = int[7](0, 65536, 32768, 21845, 16384, 13107, 10923);
 void luma(bool sharpen) {
     const int yw = p.full != 0 ? p.rawW : p.rawW / 2;
     const int yh = p.full != 0 ? p.rawH : p.rawH / 2;
-    const int words = (yw + 3) / 4;
     const int wx = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
-    if (wx >= words || r >= yh) return;
-    const int pitchW = p.yPitch >> 2;
-    const int idx = (p.srcY >> 2) + r * pitchW + wx;
-    const uint m = src[idx];
-    uint word = m;
-    if (r > 0 && r + 1 < yh) {
-        const uint lw = wx > 0 ? src[idx - 1] : 0u;
-        const uint rw = wx + 1 < words ? src[idx + 1] : 0u;
-        const uint uw = src[idx - pitchW], dw = src[idx + pitchW];
-        word = 0u;
+    if (16 * wx >= yw || r >= yh) return;
+    const int pitch = p.yPitch >> 4;
+    const int idx = (p.srcY >> 4) + r * pitch + wx;
+    const int s = sharpen ? 1 : p.stride;
+    uvec4 v;
+    if (r >= s && r + s < yh) {
+        const Row q = rowAt(idx, wx, yw);
+        const uvec4 left = leftOf(q, s), right = rightOf(q, s);
+        const uvec4 above = src(idx - s * pitch), below = src(idx + s * pitch);
         for (int k = 0; k < 4; ++k) {
-            const int c = 4 * wx + k, center = byteOf(m, k);
-            int v = center;
-            if (c > 0 && c + 1 < yw) {
-                const int l = k == 0 ? byteOf(lw, 3) : byteOf(m, k - 1);
-                const int rt = k == 3 ? byteOf(rw, 0) : byteOf(m, k + 1);
-                const int u = byteOf(uw, k), d = byteOf(dw, k);
-                if (!sharpen) {
-                    int sum = 2 * center, wt = 2;
-                    if (abs(l - center) <= p.thresh) { sum += l; ++wt; }
-                    if (abs(rt - center) <= p.thresh) { sum += rt; ++wt; }
-                    if (abs(u - center) <= p.thresh) { sum += u; ++wt; }
-                    if (abs(d - center) <= p.thresh) { sum += d; ++wt; }
-                    v = (sum * kRecip[wt] + 32768) >> 16;
-                } else {
-                    const int blur = (l + rt + u + d + 2) >> 2;
-                    const int diff = center - blur;
-                    if (diff > 10 || diff < -10) v = clamp8(center + ((diff * p.gain) >> 8));
-                }
+            const ivec4 center = bytesOf(q.c[k]);
+            const ivec4 l = bytesOf(left[k]), rt = bytesOf(right[k]);
+            const ivec4 u = bytesOf(above[k]), d = bytesOf(below[k]);
+            ivec4 o;
+            if (!sharpen) {
+                const ivec4 t = ivec4(p.thresh);
+                const ivec4 inL = ivec4(lessThanEqual(abs(l - center), t));
+                const ivec4 inR = ivec4(lessThanEqual(abs(rt - center), t));
+                const ivec4 inU = ivec4(lessThanEqual(abs(u - center), t));
+                const ivec4 inD = ivec4(lessThanEqual(abs(d - center), t));
+                const ivec4 sum = 2 * center + inL * l + inR * rt + inU * u + inD * d;
+                const ivec4 wt = 2 + inL + inR + inU + inD;
+                o = (sum * ivec4(kRecip[wt.x], kRecip[wt.y], kRecip[wt.z], kRecip[wt.w]) + 32768) >> 16;
+            } else {
+                const ivec4 diff = center - ((l + rt + u + d + 2) >> 2);
+                o = mix(center, clamp(center + ((diff * p.gain) >> 8), 0, 255),
+                        greaterThan(abs(diff), ivec4(10)));
             }
-            word |= uint(v) << uint(8 * k);
+            v[k] = wordOf(o);
         }
+        const uvec4 inside = insideOf(16 * wx, s, yw - s);
+        v = (v & inside) | (q.c & ~inside);
+    } else {
+        v = src(idx);
     }
-    put(p.dstYOut != 0, p.dstY + r * p.yPitch + 4 * wx, word);
+    put4(p.dstYOut != 0, p.dstY + r * p.yPitch + 16 * wx, v);
 }
 
 void main() {
-    if (p.pass == 0) demosaic();
-    else if (p.pass == 1) chroma();
-    else if (p.pass == 4) demosaicFull();
-    else luma(p.pass == 3);
+    if (kPass == 0) demosaic();
+    else if (kPass == 1) chroma();
+    else if (kPass == 4) demosaicFull();
+    else if (kPass == 5) chromaDenoise();
+    else luma(kPass == 3);
 }

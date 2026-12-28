@@ -10,6 +10,17 @@
 
 namespace camss {
 
+// A cropped and scaled copy of the preview frame, made in the same GPU run.
+struct GpuOutput {
+    int cropX = 0, cropY = 0, cropW = 0, cropH = 0;  // in the preview frame; all even
+    int width = 0, height = 0;  // even; the crop may be up to twice as large
+    bool limited = false;       // limited range instead of the ISP's full range
+    // Planar 4:2:0 result; null if the GPU did not make it. Valid until the
+    // next convert() with outputs.
+    const uint8_t *y = nullptr, *cb = nullptr, *cr = nullptr;
+    size_t yStride = 0, cStride = 0;
+};
+
 // One preview frame for GpuIsp::convert(): a packed RAW10 mode in, half-size
 // planar YUV 4:2:0 out (the layout of Preview::convert()).
 struct GpuFrame {
@@ -24,12 +35,17 @@ struct GpuFrame {
     uint8_t* cb = nullptr;
     uint8_t* cr = nullptr;
     size_t cStride = 0;
+    // Further sizes of this frame (preview only), and whether y, cb and cr are
+    // needed besides them.
+    GpuOutput* outputs = nullptr;
+    unsigned outputCount = 0;
+    bool copyOut = true;
 };
 
-// The preview conversion as Vulkan compute passes. Its output bytes equal the
-// CPU path's (raw10_to_yuv420_tuned with the filters off, raw10_smooth_plane()
-// on each chroma plane, raw10_preview_luma_rows() stages 0 and 1). One per
-// process; thread-safe.
+// The conversions as Vulkan compute passes. Their output bytes equal the CPU
+// path's (raw10_to_yuv420_tuned, raw10_preview_chroma() on each chroma plane,
+// raw10_preview_luma_rows(); the full-size functions for convertFull()). One
+// per process; thread-safe.
 class GpuIsp {
   public:
     static GpuIsp& instance();
@@ -52,7 +68,7 @@ class GpuIsp {
         unsigned frames = 0;
         double gpuMs = 0.0, copyMs = 0.0, totalMs = 0.0;
         unsigned zeroCopy = 0;
-        double passMs[4] = {0.0, 0.0, 0.0, 0.0};  // demosaic, chroma, denoise, sharpen
+        double passMs[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // demosaic, chroma, denoise, sharpen, scale
     };
     // Totals since the last call.
     Timing takeTiming();

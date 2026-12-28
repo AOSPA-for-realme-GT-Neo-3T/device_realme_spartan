@@ -18,6 +18,24 @@
     "Value": "1"
   },
   {
+    "VendorTag": "com.oplus.feature.video.sat.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.sat.mask",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.4k.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
     "VendorTag": "com.oplus.feature.none.sat.rear.mode",
     "Type": "String",
     "Count": "1",
@@ -46,6 +64,60 @@
     "Type": "Byte",
     "Count": "1",
     "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.rear.single.bokeh.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.tunning.back.portrait.normal.picturesize",
+    "Type": "Int32",
+    "Count": "2",
+    "Value": "4624x3468"
+  },
+  {
+    "VendorTag": "com.oplus.feature.suppernight.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.front.supernight.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.app.feature.sticker.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.fast.video.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.panorama.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.breeno.scan",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.camera.mode.data.db.version",
+    "Type": "Int32",
+    "Count": "1",
+    "Value": "2"
   },
   {
     "VendorTag": "com.oplus.rear.portrait.blur.in.hal",
@@ -93,7 +165,7 @@
     "VendorTag": "com.oplus.high.picturesize_front",
     "Type": "Int32",
     "Count": "2",
-    "Value": "2328x1746"
+    "Value": "4656x3492"
   },
   {
     "VendorTag": "com.oplus.ultra.wide.high.supported.picturesize",
@@ -205,26 +277,62 @@
   },
   {
     "VendorTag": "com.oplus.sat.zoom.marked.zoomvalues",
-    "Type": "Float",
-    "Count": "4",
+    "Type": "String",
+    "Count": "1",
     "Value": "0.6,1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.none.sat.zoom.marked.zoomvalues",
+    "Type": "String",
+    "Count": "1",
+    "Value": "1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.none.sat.none.tele.zoom.marked.zoomvalues",
+    "Type": "String",
+    "Count": "1",
+    "Value": "1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.pro.zoom.marked.zoomvalues",
+    "Type": "String",
+    "Count": "1",
+    "Value": "1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.available.sat.all.zoomvalues",
+    "Type": "String",
+    "Count": "1",
+    "Value": "0.6,1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.available.none.sat.all.zoomvalues",
+    "Type": "String",
+    "Count": "1",
+    "Value": "1.0,2.0,5.0"
+  },
+  {
+    "VendorTag": "com.oplus.available.none.sat.portrait.all.zoomvalues",
+    "Type": "String",
+    "Count": "1",
+    "Value": "1.0,2.0"
   },
   {
     "VendorTag": "com.oplus.sat.wide.support.imagesizes",
     "Type": "String",
-    "Count": "1",
-    "Value": "4624x3468"
+    "Count": "8",
+    "Value": "4624x3468x4624x2608x4624x2080x3468x3468"
   },
   {
     "VendorTag": "com.oplus.sat.ultra.support.imagesizes",
     "Type": "String",
-    "Count": "1",
-    "Value": "3264x2448"
+    "Count": "8",
+    "Value": "3264x2448x3264x1840x3264x1472x2448x2448"
   },
   {
     "VendorTag": "com.oplus.sat.tele.support.imagesizes",
     "Type": "String",
-    "Count": "1",
-    "Value": "4624x3468"
+    "Count": "8",
+    "Value": "4624x3468x4624x2608x4624x2080x3468x3468"
   }
 ]

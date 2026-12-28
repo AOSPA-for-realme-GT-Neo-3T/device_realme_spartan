@@ -72,6 +72,18 @@ class ExternalCameraDevice : public BnCameraDevice {
     // Should be of the form <major>.<minor>
     static std::string kDeviceVersion;
 
+    // Vendor metadata tags queried by OplusCamera / QComPlatformDiff.
+    static constexpr uint32_t kTagQcomLogicalCameraType = 0x80000000u;
+    static constexpr uint32_t kTagOplusLogicalCameraType = 0x80010000u;
+    // The PRO mode's white balance slider. org.codeaurora.qcamera3.manualWB: its
+    // range as a characteristic, and in requests a mode (0 off, 1 colour
+    // temperature) with the temperature in K. The camera SDK instead sends
+    // com.qti.stats.awbwrapper.AWBCCT, in K, with AWB mode OFF.
+    static constexpr uint32_t kTagManualWbMode = 0x80020000u;
+    static constexpr uint32_t kTagManualWbKelvin = 0x80020001u;
+    static constexpr uint32_t kTagManualWbRange = 0x80020002u;
+    static constexpr uint32_t kTagAwbCct = 0x80030000u;
+
   private:
     virtual std::shared_ptr<ExternalCameraDeviceSession> createSession(
             const std::shared_ptr<ICameraDeviceCallback>&, const ExternalCameraConfig& cfg,
@@ -146,6 +158,7 @@ class ExternalCameraDevice : public BnCameraDevice {
             ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES,
             ANDROID_LENS_FACING,
             ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE,
+            ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE,
             ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
             ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
             ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,

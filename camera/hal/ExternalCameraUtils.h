@@ -227,12 +227,14 @@ struct AfResult {
     float focusDistance = 0.0f;
 };
 
-// AE and flash result of one request: ANDROID_CONTROL_AE_STATE_* and
+// AE, AWB and flash result of one request: ANDROID_CONTROL_AE_STATE_* and
 // ANDROID_FLASH_STATE_*.
 struct AeResult {
     uint8_t state = ANDROID_CONTROL_AE_STATE_SEARCHING;
     uint8_t flashState = ANDROID_FLASH_STATE_UNAVAILABLE;
     uint8_t lock = ANDROID_CONTROL_AE_LOCK_OFF;
+    uint8_t awbState = ANDROID_CONTROL_AWB_STATE_CONVERGED;
+    uint8_t awbLock = ANDROID_CONTROL_AWB_LOCK_OFF;
     int64_t exposureNs = 0;
     int32_t sensitivity = 0;
     int64_t frameDurationNs = 0;
@@ -241,6 +243,8 @@ struct AeResult {
     float zoomRatio = 1.0f;
     bool fromZoomRatio = false;
     std::string activePhysicalId;
+    double sceneNs = -1.0;  // exposure the scene needs at 1x gain; < 0: not metered
+    double madeNs = -1.0;  // the frame's exposure at 1x gain
 };
 
 struct HalRequest {

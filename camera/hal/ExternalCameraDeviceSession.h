@@ -174,6 +174,9 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         camss::Route* route = nullptr;
         // Sensor mode size; set before allocateIntermediateBuffers().
         Size fullSize{0, 0};
+        // Smallest and largest preview frame of the sensors the camera switches
+        // between; set before allocateIntermediateBuffers() too.
+        Size minPreview{0, 0}, maxPreview{0, 0};
 
         Status allocateIntermediateBuffers(const Size& v4lSize, const Size& thumbSize,
                                            const std::vector<Stream>& streams,
@@ -202,6 +205,10 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         void waitForNextRequest(std::shared_ptr<HalRequest>* out);
         void signalRequestDone();
 
+        // Lets the GPU make this output along with the preview frame; false: it can't.
+        bool planGpuOutputLocked(const Size& outSize, bool limited);
+        // The output the GPU made for the frame at hand; false: there is none.
+        bool gpuOutputLocked(const Size& outSize, bool limited, YCbCrLayout* out) const;
         int cropAndScaleLocked(std::shared_ptr<AllocatedFrame>& in, const Size& outSize,
                                YCbCrLayout* out);
 
@@ -234,6 +241,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         std::shared_ptr<AllocatedFrame> mYu12ThumbFrame;
         std::unordered_map<Size, std::shared_ptr<AllocatedFrame>, SizeHasher> mIntermediateBuffers;
         std::unordered_map<Size, std::shared_ptr<AllocatedFrame>, SizeHasher> mScaledYu12Frames;
+        std::vector<camss::GpuOutput> mGpuOutputs;  // of the frame at hand
         camss::Preview mPreview;
         // Full-size JPEGs: the RAW frame of the request being processed, and the
         // sensor-size frame it is demosaiced into (only while such a stream exists).
@@ -270,10 +278,15 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     status_t initDefaultRequests();
 
     status_t fillCaptureResult(common::V1_0::helper::CameraMetadata& md, nsecs_t timestamp,
-                               const AeResult& ae, const AfResult& af);
+                               const AeResult& ae, const AfResult& af, int activeSensor);
     int configureV4l2StreamLocked(const SupportedV4L2Format& fmt, double fps = 0.0);
     int v4l2StreamOffLocked();
+    // Stops the queue and frees its buffers, whatever state a failure left it in.
+    void abandonV4l2StreamLocked();
+    // The preview-size RAW format of a sensor this camera can use.
+    SupportedV4L2Format sensorFormat(int sensor) const;
     bool switchLogicalSensorLocked(int wantSensor);
+    bool startSensorLocked(int sensor, double fps, double sceneNs, int evComp);
 
 
 
@@ -338,6 +351,14 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     // Not protected by mLock, this is almost a const.
     // Setup in constructor, reset in close() after OutputThread is joined
     int mActiveSensor = 0;
+    // Above 0 while a recording runs: set by a request with an encoder buffer, counted down by
+    // those without.
+    static constexpr int kRecordingHoldFrames = 15;
+    int mRecordingFrames = 0;
+    // Requests in a row that want the other rear sensor, and how many it takes soon after a
+    // switch.
+    static constexpr int kWantFramesAfterSwitch = 8;
+    int mWantFrames = 0;
     camss::Route mRoute;
     unique_fd mV4l2Fd;
     // Rear cameras: flash and AE state per request (request thread, mLock).
@@ -355,7 +376,14 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     common::V1_0::helper::CameraMetadata mLatestReqSetting;
 
     bool mV4l2Streaming = false;
-    SupportedV4L2Format mV4l2StreamingFmt;
+    int mV4l2StreamingSensor = -1;
+    // Lens switch of the logical rear camera: the scene's exposure on the sensor
+    // left behind until the new one has settled (-1: none), how much more
+    // exposure the ultrawide needs (optics' estimate until measured), and the
+    // earliest next try after a failed switch.
+    double mSwitchSceneNs = -1.0, mUltrawidePerMain = 2.5;
+    nsecs_t mSwitchNs = 0, mNextSwitchNs = 0;
+    SupportedV4L2Format mV4l2StreamingFmt{};
     double mV4l2StreamingFps = 0.0;
     size_t mV4L2BufferCount = 0;
     // VIDIOC_EXPBUF of each V4L2 buffer (-1: none): the GPU reads frames in place.

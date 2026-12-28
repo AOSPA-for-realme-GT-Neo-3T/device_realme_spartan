@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -30,11 +31,11 @@ namespace camss {
 using android::base::unique_fd;
 static std::atomic_bool active{false};
 const Mode& mode(int id) {
-    // Live-verified black level = 64 for all four sensors.
-    // Live Bayer correlation proved IMX471 emits GBRG/GRBG diagonal (00,11)
-    // while keeping V4L2 fourcc/mbus aligned with the kernel imx471 driver.
-    static const Mode imx{"imx471 ", "msm_csiphy4", 2328,1748,2912,
-        MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_BGGR,64};
+    // Live-verified black level = 64 for all four sensors. V4L2 fourcc and mbus
+    // code follow the kernel drivers, also where the real order differs. The
+    // full-size IMX471 mode is Quad Bayer; the sensor can't sort it itself.
+    static const Mode imx{"imx471 ", "msm_csiphy4", 4656,3496,5824,
+        MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_QUAD_BGGR,64};
     static const Mode hi{"hi846 ", "msm_csiphy0", 3264,2448,4080,
         MEDIA_BUS_FMT_SGBRG10_1X10,V4L2_PIX_FMT_SGBRG10P,RAW10_GBRG,64};
     // These are internal sensor indices. The provider assigns public Android IDs.
@@ -95,7 +96,8 @@ static void focusMetric(const uint8_t* raw, size_t len, const Mode& m, const int
     const unsigned y1 = std::min(static_cast<unsigned>(std::max(win[3], 0)), m.height);
     // A tapped region is small: sample it more densely.
     const unsigned step = x1 > x0 && x1 - x0 < 1200 ? 4u : 6u;
-    const unsigned gx = (m.pattern == RAW10_GBRG || m.pattern == RAW10_GRBG) ? 0u : 1u;
+    const raw10_bayer order = raw10_order(m.pattern);
+    const unsigned gx = (order == RAW10_GBRG || order == RAW10_GRBG) ? 0u : 1u;
     double energy = 0.0, noise = 0.0, sum = 0.0;
     size_t cnt = 0;
     for (unsigned y = y0; y + 8 <= y1; y += step) {
@@ -188,7 +190,7 @@ void Route::meter(const uint8_t* data, size_t len) {
     const auto& m=mode(sensorId);
     auto before=exposure.state();
     auto state=exposure.update(data,len,m.width,m.height,m.stride,
-        m.pattern==RAW10_GBRG || m.pattern==RAW10_GRBG,
+        m.pattern,
         [this](OmniExposure::Control item, int value) {
             const bool gain=item==OmniExposure::Control::Gain;
             const int id=gain ? V4L2_CID_ANALOGUE_GAIN : V4L2_CID_EXPOSURE;
@@ -262,11 +264,13 @@ AfReport Route::process(const AfControl& ctl, const uint8_t* data, size_t len, i
         }
         exposure.setManual(curLines, curGain);
     } else if (usable && !sensorCtl.aeLocked) {
+        exposure.setEvComp(sensorCtl.evComp);
         meter(data, len);
     }
     focusWindow(ctl, m, win);
     uint64_t key = 0;
-    for (int i = 0; i < 4; ++i) key |= uint64_t{static_cast<uint16_t>(win[i])} << (16 * i);
+    for (int i = 0; i < 4; ++i)
+        key |= uint64_t{static_cast<uint16_t>(ctl.region ? ctl.request[i] : win[i])} << (16 * i);
     const uint8_t mode0 = af.mode(), state0 = af.state();
     const int code = af.step(ctl.mode, ctl.trigger, key, usable ? frameNs : 0, monoNs(),
             settleNs(m), !sensorCtl.manualExposure && exposure.state() == OmniExposure::State::Searching,
@@ -330,6 +334,7 @@ void Route::reset() {
         close(lens);
         lens=-1;
     }
+    if (af.hasLens()) lensMemory=af;
     af=Autofocus{};
     memset(win,0,sizeof(win));
     lensWriteFailed=false;
@@ -435,9 +440,10 @@ bool Route::start(int id, int video) {
     if (id == 2) {
         lens = openLensSubdev();
         if (lens >= 0) {
-            int initPos = 1024;
+            int initPos = lensMemory.hasLens() ? lensMemory.bestCode() : 1024;
             if (control(lens, V4L2_CID_FOCUS_ABSOLUTE, initPos, true)) {
-                af = Autofocus(true, initPos);
+                af = lensMemory.hasLens() ? Autofocus::resumed(lensMemory, initPos)
+                                          : Autofocus(true, initPos);
             } else {
                 ALOGW("AK7375C V4L2_CID_FOCUS_ABSOLUTE failed: %s", strerror(errno));
                 close(lens);
@@ -446,6 +452,19 @@ bool Route::start(int id, int video) {
         }
     }
     return true;
+}
+
+void Route::seedExposure(double sceneNs, int evComp) {
+    int lines = 0, gain = 0;
+    if (sensor < 0 || sensorId < 0 || !exposure.plan(sceneNs, evComp, lines, gain)) return;
+    exposure.setEvComp(evComp);
+    int curLines = exposure.exposureLines(), curGain = exposure.analogGainCode();
+    linesChanged = true;
+    if (control(sensor, V4L2_CID_EXPOSURE, lines, true)) curLines = lines;
+    gainChanged = true;
+    if (control(sensor, V4L2_CID_ANALOGUE_GAIN, gain, true)) curGain = gain;
+    exposure.setManual(curLines, curGain, true);
+    exposure.seedNeed(sceneNs);
 }
 
 bool format(int fd, const Mode& m, v4l2_format *fmt) {
@@ -490,46 +509,129 @@ static bool parallel(const std::vector<std::function<bool()>>& tasks) {
     return ok.load();
 }
 
-// Per-sensor ISP tuning: mild chroma smoothing + coring unsharp mask,
-// without B34's noise-amplifying 1.18x saturation boost.
-static raw10_isp tuning(int selectedId, const raw10_curve* curve) {
-    raw10_isp isp{};
-    isp.curve = curve;
-    isp.denoise_uv = true;
-    if (selectedId == 2) {
-        // OV64B main (RAW10_RGGB): neutral CCM, mild edge-preserving luma denoise + gentle sharpen
-        const int16_t ccm[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
-        memcpy(isp.ccm_q8, ccm, sizeof(ccm));
-        isp.sat_q8 = 256;
-        isp.denoise_y_thresh = 8;
-        isp.sharpen_q8 = 48;
-    } else if (selectedId == 0) {
-        // HI846 ultrawide: suppress grain (luma denoise, no noise-amplifying sharpen)
-        const int16_t ccm[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
-        memcpy(isp.ccm_q8, ccm, sizeof(ccm));
-        isp.sat_q8 = 248;
-        isp.denoise_y_thresh = 14;
-        isp.sharpen_q8 = 0;
-    } else if (selectedId == 1) {
-        // IMX471 front: clean balanced color
-        const int16_t ccm[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
-        memcpy(isp.ccm_q8, ccm, sizeof(ccm));
-        isp.sat_q8 = 248;
-        isp.denoise_y_thresh = 8;
-        isp.sharpen_q8 = 24;
-    } else {
-        // OV02B10 macro: aggressive grain & chroma suppression
-        const int16_t ccm[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
-        memcpy(isp.ccm_q8, ccm, sizeof(ccm));
-        isp.sat_q8 = 224;
-        isp.denoise_y_thresh = 16;
-        isp.sharpen_q8 = 0;
+// Filter strengths per sensor, rising with the measured noise (8-bit codes of
+// preview luma at mid-grey: about 2 in good light, 5 at the highest analogue
+// gain, 8 and more in the dark). Up to 4 they are the sensor's base values.
+static void setFilters(int id, float noise, int edgeMode, int nrMode, raw10_isp& isp) {
+    int thresh = 8, sharpen = 0;
+    switch (id) {
+    case 1: sharpen = 24; break;               // IMX471 front
+    case 2: sharpen = 48; break;               // OV64B main
+    case 3: thresh = 16; break;                // OV02B10 macro
+    default: thresh = 14; break;               // HI846 ultrawide
     }
+    // edgeMode / nrMode: 0=OFF, 1=FAST (default tuned), 2=HIGH_QUALITY
+    if (edgeMode == 0) sharpen = 0;
+    else if (edgeMode == 2) sharpen = id == 3 ? 32 : std::max(sharpen, 64);
+    // Grain that passes the coring would be sharpened too.
+    isp.sharpen_q8 = static_cast<int>(
+            std::lround(sharpen * std::clamp((9.0f - noise) / 4.0f, 0.0f, 1.0f)));
+    // The tone curve's contrast already adds about a tenth of saturation to what
+    // the matrix gives. Less colour in the darkest scenes, where the chroma
+    // noise left shows most.
+    isp.sat_q8 = 232 - static_cast<int>(
+            std::lround(std::clamp((noise - 6.0f) * 8.0f, 0.0f, 32.0f)));
+    if (nrMode == 0) return;
+    if (nrMode == 2) thresh = std::max(thresh + 4, 14);
+    isp.denoise_uv = true;
+    isp.uv_passes = (noise < 3.0f ? 0 : noise < 5.0f ? 1 : 2) + (nrMode == 2 ? 1 : 0);
+    isp.uv_thresh = std::clamp(static_cast<int>(std::lround(2.0f * noise)), 4, 24);
+    isp.denoise_y_thresh =
+            std::max(thresh, std::min(26, static_cast<int>(std::lround(2.2f * noise))));
+    isp.denoise_y_wide = noise >= 6.0f;
+}
+
+// A chosen light source applies at once; the estimate goes on from it later.
+void Preview::setLight(int id, const WhiteControl& wc) {
+    if (wc.automatic()) return;
+    light = wc.kelvin > 0 ? raw10_kelvin(wc.kelvin) : raw10_fluorescent(raw10_calibration(id));
+    lightKnown = true;
+}
+
+// Every frame while the brightness is on the move, else every other one.
+bool Preview::measureDue(const WhiteControl& wc) const {
+    return frame < 3 || moving || frame - measured >= 2 || wc.madeNs != madeNs ||
+           wc.evComp != evComp || wc.manual != manual;
+}
+
+// Statistics of this frame into the smoothed look: white balance, white level,
+// noise, and the tables that depend on them.
+bool Preview::measure(const Mode& m, int id, const uint8_t* raw, size_t len,
+                      const WhiteControl& wc) {
+    const raw10_cal* cal = raw10_calibration(id);
+    if (!frame) raw10_make_shading(cal, light.mired, 1.0f, &shading);
+    raw10_stats s;
+    if (!raw10_measure(raw, len, m.stride, m.width, m.height, m.pattern, m.black, cal, &shading,
+                       wc.outdoor, &s))
+        return false;
+    const float steps = frame > measured ? static_cast<float>(frame - measured) : 1.0f;
+    // The share of a change that is taken on, for a time constant in frames.
+    const auto share = [&](float frames) {
+        return !frame ? 1.0f : 1.0f - std::exp(-steps / frames);
+    };
+    const float a = frame && frame < 3 ? 0.5f : share(10.0f);
+    // Without enough grey in view, or locked, the white balance stays.
+    if (s.white_found && wc.automatic() && (!wc.lock || !lightKnown)) {
+        const float dm = s.white.mired - light.mired, dt = s.white.tint - light.tint;
+        if (!frame || std::fabs(dm) > 3.0f || std::fabs(dt) > 0.01f) {
+            light.mired += a * dm;
+            light.tint += a * dt;
+        }
+        lightKnown = true;
+    }
+    float gain[3];
+    raw10_white_gains(cal, light, gain);
+    // The level follows the frame's own highlights, which would take exposure
+    // compensation back again.
+    const float level =
+            raw10_white_level(&s, gain, std::exp2(-static_cast<float>(wc.evComp) / 3.0f));
+    // With manual exposure the picture must follow the user's settings, and with
+    // the exposure locked it stays as it is.
+    constexpr float kManualWhite = 640.0f;
+    const float want = wc.manual ? kManualWhite : wc.hold && frame ? whiteLevel : level;
+    // The sensor's exposure jumps when AE corrects it. The level jumps along, so
+    // that the picture only shows the scene's change, and that smoothly: a big
+    // one within a few frames.
+    const float jump = frame && !wc.manual && !wc.hold && wc.madeNs > 0.0 && madeNs > 0.0
+                               ? static_cast<float>(std::clamp(wc.madeNs / madeNs, 1.0 / 64, 64.0))
+                               : 1.0f;
+    const float from = whiteLevel * jump, change = std::log(want / from);
+    const float size = std::fabs(change);
+    const float part = share(size > 0.7f ? 2.0f : size > 0.25f ? 3.0f : 4.0f);
+    whiteLevel = std::clamp(from * std::exp(part * change), 64.0f, 959.0f);
+    moving = size * (1.0f - part) > 0.04f;
+    madeNs = wc.madeNs;
+    evComp = wc.evComp;
+    manual = wc.manual;
+    measured = frame;
+    noise += share(6.0f) * (raw10_noise_codes(&s, whiteLevel) - noise);
+    // The corners' gain would lift their noise: correct them less in the dark,
+    // as the stock tuning does.
+    const float dark = std::clamp((noise - 4.0f) / 6.0f, 0.0f, 1.0f);
+    raw10_make_shading(cal, light.mired, 1.0f - 0.65f * dark, &shading);
+    raw10_tone_curve(0.045f - 0.02f * dimness(), tone);
+    return true;
+}
+
+raw10_isp Preview::tuning(const Mode& m, int id, int edgeMode, int nrMode) const {
+    const raw10_cal* cal = raw10_calibration(id);
+    raw10_isp isp{};
+    isp.tone = tone;
+    isp.lsc = &shading;
+    isp.black = m.black;
+    float gain[3];
+    raw10_white_gains(cal, light, gain);
+    for (int c = 0; c < 3; ++c)
+        isp.gain_q8[c] = static_cast<int>(std::min(131071.0f, 256.0f * 4095.0f * gain[c] / whiteLevel));
+    raw10_ccm(cal, light.mired, dimness(), isp.ccm_q8);
+    setFilters(id, noise, edgeMode, nrMode, isp);
     return isp;
 }
 
 int Preview::convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w, unsigned h,
-                     void *y, size_t pitch, void *cb, void *cr, size_t cp, int dmabuf) {
+                     void *y, size_t pitch, void *cb, void *cr, size_t cp, int dmabuf,
+                     int edgeMode, int nrMode, const WhiteControl& white, GpuOutput* outputs,
+                     unsigned outputCount, bool copyOut) {
     // RAW10 pixel order alone cannot identify the sensor. Reject ambiguous frames.
     const Mode *selected=nullptr;
     int selectedId = -1;
@@ -546,22 +648,10 @@ int Preview::convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w
     const auto& m=*selected;
     if (!raw || !y || !cb || !cr || fourcc!=m.fourcc || w!=m.width/2 || h!=m.height/2 ||
         len!=m.height*m.stride || pitch<w || cp<w/2 || pitch>65536 || cp>65536) return -EINVAL;
-    if (frame < 3 || frame % 4 == 0) {
-        raw10_curve next;
-        if (!raw10_preview_curve(raw,len,m.stride,m.width,m.height,m.pattern,m.black,&next))
-            return -EINVAL;
-        if (!frame) curve=next;
-        else {
-            auto blend=[](auto& out, const auto& in) {
-                for (int i=0;i<1024;++i) out[i]=(3*out[i]+in[i]+2)/4;
-            };
-            blend(curve.red,next.red);
-            blend(curve.green,next.green);
-            blend(curve.blue,next.blue);
-        }
-    }
+    setLight(selectedId, white);
+    if (measureDue(white) && !measure(m, selectedId, raw, len, white)) return -EINVAL;
     ++frame;
-    const raw10_isp isp = tuning(selectedId, &curve);
+    const raw10_isp isp = tuning(m, selectedId, edgeMode, nrMode);
     uint8_t* const py = static_cast<uint8_t*>(y);
     uint8_t* const pcb = static_cast<uint8_t*>(cb);
     uint8_t* const pcr = static_cast<uint8_t*>(cr);
@@ -580,19 +670,28 @@ int Preview::convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w
         f.cb = pcb;
         f.cr = pcr;
         f.cStride = cp;
+        f.outputs = outputs;
+        f.outputCount = outputCount;
+        const bool check = gpuFrames == 0;
+        f.copyOut = copyOut || check;
         GpuIsp& g = GpuIsp::instance();
         if (g.convert(f)) {
-            if (gpuFrames < 3 || gpuFrames % kGpuCheckEvery == 0) {
+            if (check) {
                 if (const int r = checkAgainstCpu(m, raw, isp, w, h, py, pitch, pcb, pcr, cp))
                     return r;
+                if (!gpu)
+                    for (unsigned i = 0; i < outputCount; ++i) outputs[i].y = nullptr;
             }
             if (++gpuFrames % kGpuLogEvery == 0) {
                 const GpuIsp::Timing t = g.takeTiming();
                 if (t.frames)
                     ALOGI("GPU preview %ux%u: %.1f ms a frame (GPU %.1f, copy-out %.1f), %u of %u "
-                          "read in place, %u checks against the CPU path passed", w, h,
+                          "read in place, %u checks against the CPU path passed; light %.0f K "
+                          "tint %+.2f%s, digital gain %.1f, noise %.1f", w, h,
                           t.totalMs / t.frames, t.gpuMs / t.frames, t.copyMs / t.frames,
-                          t.zeroCopy, t.frames, gpuChecks);
+                          t.zeroCopy, t.frames, gpuChecks, 1e6f / light.mired, light.tint,
+                          !white.automatic() ? " (manual)" : white.lock ? " (locked)" : "",
+                          959.0f / whiteLevel, noise);
             }
             return 0;
         }
@@ -640,53 +739,85 @@ int Preview::convertCpu(const Mode& m, const uint8_t *raw, const raw10_isp& isp,
                         unsigned h, uint8_t *py, size_t pitch, uint8_t *pcb, uint8_t *pcr,
                         size_t cp) {
     uv.resize(w*h/2);
-    // In parallel: demosaic bands of whole 4-row blocks with the filters off,
-    // then the filters over the whole frame (chroma per plane; luma from y
-    // into a scratch plane and back), each step split into bands.
-    raw10_isp plain = isp;
-    plain.denoise_uv = false;
-    plain.denoise_y_thresh = 0;
-    plain.sharpen_q8 = 0;
+    // In parallel: demosaic bands of whole 4-row blocks, then the filters over
+    // the whole frame (chroma per plane; luma through scratch planes and back),
+    // each step split into bands.
+    const size_t len = static_cast<size_t>(m.stride) * m.height;
     constexpr unsigned kBands = 12;  // more bands than threads: see parallel()
-    std::vector<std::function<bool()>> demosaic, denoise, sharpen;
+    std::vector<std::function<bool()>> demosaic, denoise, wide, sharpen;
     for (unsigned i=0; i<kBands; ++i) {
         const size_t r0 = (static_cast<size_t>(m.height) * i / kBands) & ~size_t{3};
         const size_t r1 = i + 1 == kBands ? m.height :
                 (static_cast<size_t>(m.height) * (i + 1) / kBands) & ~size_t{3};
         demosaic.push_back([&, r0, r1] {
-            return raw10_to_yuv420_tuned(raw + r0*m.stride, (r1-r0)*m.stride, m.stride, m.width,
-                    r1-r0, m.pattern, &plain, YUV420_NV12,
-                    {py + r0/2*pitch, pitch*((r1-r0)/2), pitch},
-                    {uv.data() + r0/4*w, static_cast<size_t>(w)*((r1-r0)/4), w});
+            return raw10_to_yuv420_tuned(raw, len, m.stride, m.width, m.height, m.pattern, &isp,
+                    r0, r1, YUV420_NV12, {py, pitch*h, pitch}, {uv.data(), uv.size(), w});
         });
     }
     if (!parallel(demosaic)) return -EINVAL;
     libyuv::SplitUVPlane(uv.data(),w,pcb,cp,pcr,cp,w/2,h/2);
-    if (isp.denoise_uv) {
-        denoise.push_back([&] { return raw10_smooth_plane({pcb, cp*(h/2), cp}, w/2, h/2); });
-        denoise.push_back([&] { return raw10_smooth_plane({pcr, cp*(h/2), cp}, w/2, h/2); });
-    }
+    denoise.push_back([&] { return raw10_preview_chroma(&isp, m.width, m.height, {pcb, cp*(h/2), cp}); });
+    denoise.push_back([&] { return raw10_preview_chroma(&isp, m.width, m.height, {pcr, cp*(h/2), cp}); });
     if (isp.denoise_y_thresh > 0 || isp.sharpen_q8 > 0) {
-        yScratch.resize(static_cast<size_t>(w)*h);
-        const camera_plane ly{py, pitch*h, pitch}, ls{yScratch.data(), yScratch.size(), w};
+        const size_t ys = static_cast<size_t>(w)*h;
+        yScratch.resize(isp.denoise_y_wide ? 2*ys : ys);
+        const camera_plane ly{py, pitch*h, pitch}, ls{yScratch.data(), ys, w};
+        const camera_plane lt = isp.denoise_y_wide ? camera_plane{yScratch.data() + ys, ys, w} : ls;
         for (unsigned i=0; i<kBands; ++i) {
             const size_t r0 = static_cast<size_t>(h) * i / kBands;
             const size_t r1 = static_cast<size_t>(h) * (i + 1) / kBands;
             denoise.push_back([&, ly, ls, r0, r1] {
                 return raw10_preview_luma_rows(&isp, w, h, 0, ly, ls, r0, r1);
             });
-            sharpen.push_back([&, ly, ls, r0, r1] {
-                return raw10_preview_luma_rows(&isp, w, h, 1, ls, ly, r0, r1);
+            if (isp.denoise_y_wide)
+                wide.push_back([&, ls, lt, r0, r1] {
+                    return raw10_preview_luma_rows(&isp, w, h, 2, ls, lt, r0, r1);
+                });
+            sharpen.push_back([&, ly, lt, r0, r1] {
+                return raw10_preview_luma_rows(&isp, w, h, 1, lt, ly, r0, r1);
             });
         }
     }
-    if (!parallel(denoise) || !parallel(sharpen)) return -EINVAL;
+    if (!parallel(denoise) || !parallel(wide) || !parallel(sharpen)) return -EINVAL;
     return 0;
 }
 
 static double msBetween(std::chrono::steady_clock::time_point a,
                         std::chrono::steady_clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// The bytes gpu_scale.comp must give for one plane of an output (channel 0: Y,
+// 1: Cb, 2: Cr), counted where they differ.
+static size_t scaleDiffers(const GpuOutput& o, int channel, const uint8_t* src, size_t pitch) {
+    const int half = channel ? 2 : 1;
+    const uint8_t* got = channel == 0 ? o.y : channel == 1 ? o.cb : o.cr;
+    const size_t gotPitch = channel ? o.cStride : o.yStride;
+    const int loX = o.cropX / half, loY = o.cropY / half, w = o.width / half, h = o.height / half;
+    const int hiX = loX + o.cropW / half - 1, hiY = loY + o.cropH / half - 1;
+    const int dx = static_cast<int>((static_cast<int64_t>(o.cropW / half) << 16) / w);
+    const int dy = static_cast<int>((static_cast<int64_t>(o.cropH / half) << 16) / h);
+    size_t differ = 0;
+    for (int r = 0; r < h; ++r) {
+        const int fy = std::clamp((loY << 16) + dy / 2 - 32768 + r * dy, loY << 16, hiY << 16);
+        const uint8_t* top = src + static_cast<size_t>(fy >> 16) * pitch;
+        const uint8_t* bot = src + static_cast<size_t>(std::min((fy >> 16) + 1, hiY)) * pitch;
+        const int wy = (fy >> 8) & 255;
+        for (int c = 0; c < w; ++c) {
+            const int fx = std::clamp((loX << 16) + dx / 2 - 32768 + c * dx, loX << 16, hiX << 16);
+            const int a = fx >> 16, b = std::min(a + 1, hiX), wx = (fx >> 8) & 255;
+            int v = ((top[a] * (256 - wx) + top[b] * wx) * (256 - wy) +
+                     (bot[a] * (256 - wx) + bot[b] * wx) * wy + 32768) >> 16;
+            if (o.limited && !channel) {
+                v = 16 + (v * 219 + 127) / 255;
+            } else if (o.limited) {
+                const int s = (v - 128) * 224;
+                v = 128 + (s + (s >= 0 ? 127 : -127)) / 255;
+            }
+            differ += got[static_cast<size_t>(r) * gotPitch + static_cast<size_t>(c)] != v;
+        }
+    }
+    return differ;
 }
 
 int checkGpu() {
@@ -732,7 +863,8 @@ int checkGpu() {
                 seed = seed * 1664525u + 1013904223u;
                 const unsigned px = x / 5 * 4 + x % 5;
                 const unsigned v = 16 + yy * 120 / m.height + px * 60 / m.width +
-                                   ((px / 37 + yy / 23) % 3 == 0 ? 50 : 0) + (seed >> 27);
+                                   ((px / 37 + yy / 23) % 3 == 0 ? 50 : 0) +
+                                   (seed >> (id & 1 ? 27 : 30));  // night and daylight filters
                 row[x] = static_cast<uint8_t>(x % 5 == 4 ? seed >> 24 : std::min(v, 255u));
             }
         }
@@ -780,6 +912,56 @@ int checkGpu() {
                    t.passMs[0] / t.frames, t.passMs[1] / t.frames, t.passMs[2] / t.frames,
                    t.passMs[3] / t.frames);
         {
+            // A recording's two streams, a photo preview, and 4x zoom.
+            const int iw = static_cast<int>(w), ih = static_cast<int>(h);
+            const auto wide = [&](int zoom) {
+                return std::array<int, 4>{(iw - iw / zoom / 2 * 2) / 4 * 2,
+                                          (ih - iw * 9 / 16 / zoom / 2 * 2) / 4 * 2,
+                                          iw / zoom / 2 * 2, iw * 9 / 16 / zoom / 2 * 2};
+            };
+            const std::array<int, 4> c1 = wide(1), c4 = wide(4);
+            GpuOutput outs[4];
+            const int size[4][2] = {{1920, 1080}, {1920, 1080}, {1440, 1080}, {1920, 1080}};
+            for (int i = 0; i < 4; ++i) {
+                const std::array<int, 4> c = i == 2 ? std::array<int, 4>{0, 0, iw, ih}
+                                                    : i == 3 ? c4 : c1;
+                outs[i].cropX = c[0];
+                outs[i].cropY = c[1];
+                outs[i].cropW = c[2];
+                outs[i].cropH = c[3];
+                outs[i].width = size[i][0];
+                outs[i].height = size[i][1];
+                outs[i].limited = i == 1;
+            }
+            size_t bad = 0;
+            double scaleMs = 0.0, pairMs = 0.0;
+            for (int i = 0; i < 6; ++i) {
+                const unsigned count = i < 3 ? 4 : 2;
+                g.takeTiming();
+                const auto t0 = std::chrono::steady_clock::now();
+                if (onGpu.convert(m.fourcc, raw, len, w, h, a.data(), w, a.data() + ys,
+                                  a.data() + ys + cs, w / 2, buf.get(), 1, 1, {}, outs, count,
+                                  i < 3)) {
+                    printf("FAIL %s: convert with outputs\n", m.sensor);
+                    return 1;
+                }
+                if (i >= 3) {
+                    pairMs += msBetween(t0, std::chrono::steady_clock::now());
+                    scaleMs += g.takeTiming().passMs[4];
+                    continue;
+                }
+                for (unsigned k = 0; k < count; ++k)
+                    bad += outs[k].y ? scaleDiffers(outs[k], 0, a.data(), w) +
+                                               scaleDiffers(outs[k], 1, a.data() + ys, w / 2) +
+                                               scaleDiffers(outs[k], 2, a.data() + ys + cs, w / 2)
+                                     : 1;
+            }
+            printf("%s %sscaled outputs: %zu bytes differ; a frame as two 1080p streams %.1f ms "
+                   "(scaling %.2f)\n", bad ? "FAIL" : "PASS", m.sensor, bad, pairMs / 3,
+                   scaleMs / 3);
+            if (bad) failed = 1;
+        }
+        {
             const size_t fys = static_cast<size_t>(m.width) * m.height;
             const size_t fcs = static_cast<size_t>(m.width / 2) * (m.height / 2);
             std::vector<uint8_t> fa(fys + 2 * fcs), fb(fys + 2 * fcs);
@@ -808,7 +990,8 @@ int checkGpu() {
 }
 
 int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w, unsigned h,
-                         void *y, size_t pitch, void *cb, void *cr, size_t cp) {
+                         void *y, size_t pitch, void *cb, void *cr, size_t cp, int edgeMode,
+                         int nrMode, const WhiteControl& white) {
     const Mode *selected=nullptr;
     int selectedId = -1;
     for (int id=0; id<4; ++id) {
@@ -823,13 +1006,13 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
     if (!selected || !raw || !y || !cb || !cr || pitch<w || cp<w/2 || pitch>65536 || cp>65536)
         return -EINVAL;
     const auto& m=*selected;
+    setLight(selectedId, white);
     if (!frame) {
-        // No preview frame yet: take the tone curve from this frame.
-        if (!raw10_preview_curve(raw,len,m.stride,m.width,m.height,m.pattern,m.black,&curve))
-            return -EINVAL;
+        // No preview frame yet: measure this one.
+        if (!measure(m, selectedId, raw, len, white)) return -EINVAL;
         frame = 1;
     }
-    const raw10_isp isp = tuning(selectedId, &curve);
+    const raw10_isp isp = tuning(m, selectedId, edgeMode, nrMode);
     if (gpu) {
         GpuFrame gf;
         gf.raw = raw;
@@ -850,15 +1033,17 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
     const camera_plane py{static_cast<uint8_t*>(y), pitch*h, pitch};
     const camera_plane pu{static_cast<uint8_t*>(cb), cp*(h/2), cp};
     const camera_plane pv{static_cast<uint8_t*>(cr), cp*(h/2), cp};
-    fullScratch.resize(static_cast<size_t>(w)*h);
-    const camera_plane pt{fullScratch.data(), fullScratch.size(), w};
+    const size_t ys = static_cast<size_t>(w)*h;
+    fullScratch.resize(isp.denoise_y_wide ? 2*ys : ys);
+    const camera_plane pt{fullScratch.data(), ys, w};
+    const camera_plane ps = isp.denoise_y_wide ? camera_plane{fullScratch.data() + ys, ys, w} : pt;
     // Each step runs as parallel tasks; steps are separated by a join.
     constexpr unsigned kBands = 4;
     auto rows = [&](unsigned i, size_t& r0, size_t& r1) {
         r0 = (static_cast<size_t>(h) * i / kBands) & ~size_t{1};
         r1 = i + 1 == kBands ? h : (static_cast<size_t>(h) * (i + 1) / kBands) & ~size_t{1};
     };
-    std::vector<std::function<bool()>> demosaic, denoise, sharpen;
+    std::vector<std::function<bool()>> demosaic, denoise, wide, sharpen;
     for (unsigned i=0; i<kBands; ++i) {
         demosaic.push_back([&, i] {
             size_t r0, r1;
@@ -871,15 +1056,22 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
             rows(i, r0, r1);
             return raw10_full_luma_rows(&isp,w,h,0,py,pt,r0,r1);
         });
+        if (isp.denoise_y_wide)
+            wide.push_back([&, i] {
+                size_t r0, r1;
+                rows(i, r0, r1);
+                return raw10_full_luma_rows(&isp,w,h,2,pt,ps,r0,r1);
+            });
         sharpen.push_back([&, i] {
             size_t r0, r1;
             rows(i, r0, r1);
-            return raw10_full_luma_rows(&isp,w,h,1,pt,py,r0,r1);
+            return raw10_full_luma_rows(&isp,w,h,1,ps,py,r0,r1);
         });
     }
     denoise.push_back([&] { return raw10_full_chroma(&isp,w,h,pu); });
     denoise.push_back([&] { return raw10_full_chroma(&isp,w,h,pv); });
-    if (!parallel(demosaic) || !parallel(denoise) || !parallel(sharpen)) return -EINVAL;
+    if (!parallel(demosaic) || !parallel(denoise) || !parallel(wide) || !parallel(sharpen))
+        return -EINVAL;
     return 0;
 }
 }

@@ -9,6 +9,7 @@
 #include "raw10.h"
 #include "OmniExposure.h"
 #include "Autofocus.h"
+#include "GpuIsp.h"
 
 namespace camss {
 struct Mode {
@@ -41,6 +42,21 @@ inline void fullJpegSize(const Mode& m, unsigned* w, unsigned* h) {
     *w = m.width;
     *h = (m.width % 4 == 0 && h43 <= m.height && m.height - h43 <= 8) ? h43 : m.height;
 }
+// The photo sizes made from the full-size frame: 4:3, and cut out of it 1:1,
+// 16:9 and 20:9 (the phone's screen).
+struct StillSize {
+    int32_t width, height;
+};
+inline std::array<StillSize, 4> stillSizes(const Mode& m) {
+    unsigned w, h;
+    fullJpegSize(m, &w, &h);
+    const auto wide = [w](unsigned a, unsigned b) {
+        return StillSize{static_cast<int32_t>(w), static_cast<int32_t>((w * b / a + 8) & ~15u)};
+    };
+    const int32_t side = static_cast<int32_t>(h & ~3u);
+    return {StillSize{static_cast<int32_t>(w), static_cast<int32_t>(h)}, StillSize{side, side},
+            wide(16, 9), wide(20, 9)};
+}
 struct Graph {
     std::string media, video;
     std::array<media_entity_desc,5> entities{};
@@ -52,6 +68,9 @@ struct AfControl {
     uint8_t mode = 0, trigger = 0;
     bool region = false;
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    // The region as the request had it. It names the AF window, so that digital
+    // zoom, which moves the region in the frame, does not look like a new one.
+    int request[4] = {0, 0, 0, 0};
 };
 // AF result of one request: ANDROID_CONTROL_AF_STATE_*, ANDROID_LENS_STATE_*
 // and the lens position in uncalibrated diopters.
@@ -67,6 +86,19 @@ struct SensorControl {
     bool aeLocked = false;
     bool manualFocus = false;
     float focusDiopters = -1.0f;  // < 0 keeps current lens position
+    int evComp = 0;               // AE exposure compensation in 1/3 EV steps [-6, 6]
+};
+// White balance of one request; by default estimated from the frames.
+struct WhiteControl {
+    bool lock = false;         // keep the current white balance
+    int kelvin = 0;            // > 0: this colour temperature (RAW10_MIN/MAX_KELVIN)
+    bool fluorescent = false;  // the calibrated cool white fluorescent lamp
+    float outdoor = 0.0f;      // 0 .. 1: the metered brightness says daylight
+    int evComp = 0;            // AE compensation, in 1/3 EV steps
+    double madeNs = -1.0;      // the frame's exposure at 1x gain; -1: not known
+    bool manual = false;       // manual exposure: no automatic brightness
+    bool hold = false;         // exposure locked: keep the brightness
+    bool automatic() const { return kelvin <= 0 && !fluorescent; }
 };
 // ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE of the camera with a lens.
 constexpr float kMinFocusDiopters = 10.0f;
@@ -92,8 +124,20 @@ class Route {
     // For the flash: the exposure the scene needs (OmniExposure::need) and
     // the current exposure time (per-sensor line time).
     double exposureNeed() const { return exposure.need(); }
+    // For a lens switch: the scene's exposure at 1x gain on this sensor (-1:
+    // not metered yet), and the same as this sensor's start exposure. Call
+    // seedExposure() between start() and STREAMON: the drivers cache the
+    // controls and write them before the first frame.
+    double sceneExposureNs() const { return exposure.needNs(); }
+    // The exposure at 1x gain of the frame process() has just seen.
+    double frameExposureNs() const { return exposure.frameNs(); }
+    void seedExposure(double sceneNs, int evComp);
     int64_t exposureNs() const {
         return std::min<int64_t>(45000000, appliedExposureNs());
+    }
+    // The pixel layout of the frames of the sensor in use.
+    raw10_bayer pattern() const {
+        return mode((sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId).pattern;
     }
     int64_t appliedExposureNs() const {
         const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
@@ -132,8 +176,9 @@ class Route {
     int originalGain = 0, originalExposure = 0;
     unsigned enabled = 0;
     media_link_desc links[2]{};
-    // Contrast AF (OV64B + AK7375C); fixed focus elsewhere.
-    Autofocus af;
+    // Contrast AF (OV64B + AK7375C); fixed focus elsewhere. lensMemory keeps
+    // the last focus over reset(), for the way back from another sensor.
+    Autofocus af, lensMemory;
     int win[4]{};
     bool lensWriteFailed = false;
 };
@@ -157,25 +202,52 @@ class Preview {
   public:
     // The half-size preview of one RAW frame: on the GPU when it can (dmabuf:
     // the RAW buffer as a dma-buf, which the GPU then reads in place; -1: the
-    // GPU gets a copy), else on the CPU. Both give the same bytes: the first
-    // GPU frames and then every kGpuCheckEvery-th are checked against the CPU.
+    // GPU gets a copy), else on the CPU. Both give the same bytes, which is
+    // checked on the first GPU frame. outputs: further sizes of the frame for
+    // the GPU to make along with it (left empty by the CPU path); copyOut:
+    // whether y, cb and cr are needed besides them.
     int convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned width, unsigned height,
-                void *y, size_t yStride, void *cb, void *cr, size_t cStride, int dmabuf = -1);
+                void *y, size_t yStride, void *cb, void *cr, size_t cStride, int dmabuf = -1,
+                int edgeMode = 1, int nrMode = 1, const WhiteControl& white = {},
+                GpuOutput* outputs = nullptr, unsigned outputCount = 0, bool copyOut = true);
     // false: the CPU path only (the self-test's reference).
     void useGpu(bool on) { gpu = on; }
-    void resetCurve() { frame = 0; }
+    // Measure afresh (another sensor); the light source is kept if locked.
+    void resetCurve() {
+        frame = measured = 0;
+        madeNs = -1.0;
+    }
     // Full-resolution I420 (width x height of the sensor mode) for still
-    // captures, using the tone curve kept up to date by convert().
+    // captures, with the white balance and tables kept up to date by convert().
     int convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsigned width,
                     unsigned height, void *y, size_t yStride, void *cb, void *cr,
-                    size_t cStride);
+                    size_t cStride, int edgeMode = 1, int nrMode = 1,
+                    const WhiteControl& white = {});
   private:
-    raw10_curve curve{};
+    // The look, smoothed over frames, and the tables made from it.
+    raw10_white light{200.0f, 0.0f};  // 5000 K until measured
+    bool lightKnown = false;
+    float whiteLevel = 959.0f;  // RAW level above black that becomes white
+    float noise = 2.0f;         // see raw10_noise_codes()
+    uint8_t tone[RAW10_TONE_N]{};
+    raw10_shading shading{};
     unsigned frame = 0;
+    // The frame measured last, what it was made with, and whether the
+    // brightness still moves.
+    unsigned measured = 0;
+    double madeNs = -1.0;
+    int evComp = 0;
+    bool manual = false, moving = false;
+    bool measureDue(const WhiteControl& wc) const;
+    // 0 good light .. 1 dim: which of the calibrated matrices to use.
+    float dimness() const { return std::clamp((noise - 2.0f) / 3.0f, 0.0f, 1.0f); }
+    bool measure(const Mode& m, int id, const uint8_t* raw, size_t len, const WhiteControl& wc);
+    void setLight(int id, const WhiteControl& wc);
+    raw10_isp tuning(const Mode& m, int id, int edgeMode, int nrMode) const;
     std::vector<uint8_t> uv;
     std::vector<uint8_t> fullScratch;
     std::vector<uint8_t> yScratch;
-    static constexpr unsigned kGpuCheckEvery = 300, kGpuLogEvery = 300;  // ~10 s at 30 fps
+    static constexpr unsigned kGpuLogEvery = 300;  // ~10 s at 30 fps
     int convertCpu(const Mode& m, const uint8_t *raw, const raw10_isp& isp, unsigned w,
                    unsigned h, uint8_t *y, size_t pitch, uint8_t *cb, uint8_t *cr, size_t cp);
     int checkAgainstCpu(const Mode& m, const uint8_t *raw, const raw10_isp& isp, unsigned w,

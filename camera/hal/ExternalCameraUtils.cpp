@@ -475,6 +475,14 @@ int getCropRect(CroppingType ct, const Size& inSize, const Size& outSize, IMappe
         return 0;
     }
 
+    // The picture is cut at the sides if it is narrower than the frame, else
+    // above and below; ct only says which way was meant for all the usual sizes.
+    if (static_cast<uint64_t>(outH) * inW / outW > inH) {
+        ct = HORIZONTAL;
+    } else if (static_cast<uint64_t>(outW) * inH / outH > inW) {
+        ct = VERTICAL;
+    }
+
     if (ct == VERTICAL) {
         uint64_t scaledOutH = static_cast<uint64_t>(outH) * inW / outW;
         if (scaledOutH > inH) {
@@ -806,12 +814,8 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
 
     UPDATE(md, ANDROID_CONTROL_AE_LOCK, &ae.lock, 1);
 
-    // Set AWB state to converged to indicate the frame should be good to use.
-    const uint8_t awbState = ANDROID_CONTROL_AWB_STATE_CONVERGED;
-    UPDATE(md, ANDROID_CONTROL_AWB_STATE, &awbState, 1);
-
-    const uint8_t awbLock = ANDROID_CONTROL_AWB_LOCK_OFF;
-    UPDATE(md, ANDROID_CONTROL_AWB_LOCK, &awbLock, 1);
+    UPDATE(md, ANDROID_CONTROL_AWB_STATE, &ae.awbState, 1);
+    UPDATE(md, ANDROID_CONTROL_AWB_LOCK, &ae.awbLock, 1);
 
     UPDATE(md, ANDROID_FLASH_STATE, &ae.flashState, 1);
 
@@ -835,7 +839,8 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
             cropH,
     };
     UPDATE(md, ANDROID_SCALER_CROP_REGION, crop_region, ARRAY_SIZE(crop_region));
-    const float zoomRatio = fromRatio ? zoom : 1.0f;
+    // The zoom of the picture, which can differ from the request while a lens is held.
+    const float zoomRatio = !fromRatio ? 1.0f : ae.zoomRatio > 0.0f ? ae.zoomRatio : zoom;
     UPDATE(md, ANDROID_CONTROL_ZOOM_RATIO, &zoomRatio, 1);
     if (!ae.activePhysicalId.empty()) {
         const uint8_t* pid = reinterpret_cast<const uint8_t*>(ae.activePhysicalId.c_str());

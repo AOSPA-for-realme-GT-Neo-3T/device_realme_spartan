@@ -32,7 +32,7 @@ class Autofocus {
         kInactive = 0, kPassiveScan = 1, kPassiveFocused = 2, kActiveScan = 3,
         kFocusedLocked = 4, kNotFocusedLocked = 5, kPassiveUnfocused = 6
     };
-    static constexpr int kMaxCode = 4095, kCoarseStep = 384, kFineStep = 96;
+    static constexpr int kMaxCode = 4095, kCoarseStep = 384, kFineStep = 96, kParkCode = 800;
     static constexpr int kTopCoarse = kMaxCode / kCoarseStep * kCoarseStep;
     static constexpr unsigned kMaxSamples = 32;
 
@@ -50,6 +50,17 @@ class Autofocus {
 
     Autofocus() = default;
     Autofocus(bool hasLens, int startCode) : lens(hasLens), lensCode(startCode) {}
+    // For a lens that was released and is taken again (a lens switch): keeps
+    // what the last searches found, so that the next continuous mode verifies
+    // that position with one frame instead of searching the whole range.
+    static Autofocus resumed(const Autofocus& old, int startCode) {
+        Autofocus a(true, startCode);
+        a.ref = old.ref;
+        a.other = old.other;
+        return a;
+    }
+    // Where the last search with the current window found focus, else the lens.
+    int bestCode() const { return ref.valid && ref.found ? ref.code : lensCode; }
 
     // One request, in order: its AF mode and trigger and its AF window (any
     // key that is equal for equal windows), then its frame. measure(score,
@@ -398,6 +409,12 @@ class Autofocus {
         if (lo >= 0 && hi >= 0)
             code += static_cast<int>(std::lround(vertex(scores[lo], peak, scores[hi]) * kFineStep));
         found = peak >= kMinScore && peak >= kMinRatio * lowest;
+        if (!found) {
+            // No contrast peak (e.g. dark/flat scene): park at the last good
+            // focus for this window, or a mid-far hyperfocal code instead of
+            // leaving the lens at a random noise maximum (often near macro).
+            code = (ref.valid && ref.found) ? ref.code : kParkCode;
+        }
         finalCode = code;
         peakScore = peak;
         phase = Phase::Final;

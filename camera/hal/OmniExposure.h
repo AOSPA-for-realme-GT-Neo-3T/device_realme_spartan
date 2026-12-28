@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "raw10.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -22,8 +23,8 @@ class OmniExposure {
     static constexpr SensorTiming timingForSensor(int id) {
         switch (id) {
         case 0: return SensorTiming{13194, 2526, 6, 6, 2524, 0, 240, 8, 2524, 0};     // hi846 UW (3800/288M)
-        case 1: return SensorTiming{7843, 2124, 10, 4, 2114, 0, 960, 1, 1000, 0};     // imx471 front (2560/326.4M)
-        case 2: return SensorTiming{9500, 4102, 38, 4, 4064, 256, 3840, 1, 4064, 512}; // ov64b main
+        case 1: return SensorTiming{8856, 3762, 10, 4, 3752, 0, 960, 1, 1000, 0};     // imx471 front 16MP (5120/578.133M)
+        case 2: return SensorTiming{8125, 4102, 38, 4, 4064, 256, 3840, 1, 4064, 512}; // ov64b main (936/115.2M)
         case 3: return SensorTiming{27000, 1222, 22, 4, 1200, 16, 240, 1, 538, 16};   // ov02b10 macro
         default: return SensorTiming{9500, 3508, 38, 4, 1200, 16, 240, 1, 538, 16};
         }
@@ -78,7 +79,7 @@ class OmniExposure {
     static constexpr Limits limitsForSensor(int id) {
         switch (id) {
         case 0: return Limits{2524, 0, 128, 2524, 0, 8};   // hi846 ultrawide (cap 9x gain to reduce noise)
-        case 1: return Limits{2114, 0, 640, 1000, 0, 1};   // imx471 front (exact V4L2 max=2114)
+        case 1: return Limits{3752, 0, 640, 1000, 0, 1};   // imx471 front 16MP (exact V4L2 max=3752)
         case 2: return Limits{4064, 256, 1536, 4064, 512, 1}; // ov64b main (start at 2x gain, cap 6x)
         case 3: return Limits{1200, 16, 112, 538, 16, 1};  // ov02b10 macro (cap 7x gain to reduce noise)
         default: return Limits{0, 0, 0, 0, 0, 1};
@@ -95,26 +96,85 @@ class OmniExposure {
         lines = exposure;
         gainCode = gain;
         sensorId = id;
+        liveLines = lines;
+        liveGain = gainCode;
         current = State::Searching;
         return true;
     }
     State state() const { return current; }
     int exposureLines() const { return lines; }
     int analogGainCode() const { return gainCode; }
-    void setManual(int newLines, int newGain) {
-        lines = newLines;
-        gainCode = newGain;
+    // fresh: the stream starts with them, else they show some frames later.
+    void setManual(int newLines, int newGain, bool fresh = false) {
+        if (newLines != lines || newGain != gainCode) {
+            lines = newLines;
+            gainCode = newGain;
+            pending = true;
+            age = 0;
+        }
+        if (fresh) {
+            pending = false;
+            liveLines = lines;
+            liveGain = gainCode;
+            skip = 1;
+        }
         stable = 0;
-        skip = 2;
     }
+    void setEvComp(int steps) {
+        const int clamped = std::clamp(steps, -6, 6);
+        if (clamped != evSteps) {
+            evSteps = clamped;
+            if (current == State::Stable) current = State::Searching;
+            stable = 0;
+        }
+    }
+    int evComp() const { return evSteps; }
     // Exposure the scene needs to reach the target, in units of the longest
     // exposure at 1x gain, from the last metered frame; -1 before one.
     // Above ~4 the scene is dark enough for auto flash.
     double need() const { return needValue; }
+    // The same as exposure time at 1x gain in ns; -1 before a metered frame.
+    double needNs() const {
+        return needValue > 0.0 && sensorId >= 0
+                       ? needValue * bounds.maxLines * timingForSensor(sensorId).lineNs
+                       : -1.0;
+    }
+    // What another sensor metered, until this one has.
+    void seedNeed(double ns) {
+        if (ns > 0.0 && sensorId >= 0 && bounds.maxLines > 0)
+            needValue = ns / (static_cast<double>(bounds.maxLines) * timingForSensor(sensorId).lineNs);
+    }
+    // Exposure at 1x gain of the frame metered last, in ns; -1 before one.
+    double frameNs() const {
+        return sensorId >= 0 && liveLines > 0
+                       ? totalOf(liveLines, liveGain) * timingForSensor(sensorId).lineNs
+                       : -1.0;
+    }
+    // Lines and gain code that reach the target when the scene needs sceneNs of
+    // exposure at 1x gain: time first, gain only past the longest exposure. From
+    // 10 ms on the time is a whole number of half-waves of the 50 Hz mains, or
+    // lamps would draw bands into the picture.
+    bool plan(double sceneNs, int ev, int& outLines, int& outGain) const {
+        if (sensorId < 0 || bounds.maxLines <= 0 || !(sceneNs > 0.0)) return false;
+        constexpr double kHalfWaveNs = 1e7;
+        const double lineNs = timingForSensor(sensorId).lineNs;
+        const double total = std::clamp(sceneNs * std::pow(2.0, std::clamp(ev, -6, 6) / 3.0) / lineNs,
+                                        4.0, 1e6);
+        double time = std::min<double>(std::round(total), bounds.maxLines);
+        const double waves = std::floor(time * lineNs / kHalfWaveNs + 0.02);
+        if (waves >= 1.0) time = std::min(std::round(waves * kHalfWaveNs / lineNs), time);
+        const double most = gainX(bounds.maxGain);
+        if (total / time > most) time = std::min<double>(std::round(total / most), bounds.maxLines);
+        outLines = static_cast<int>(time);
+        const double gain = std::clamp(total / time, 1.0, 64.0);
+        outGain = std::clamp(isoToGainCode(sensorId, static_cast<int32_t>(std::lround(100.0 * gain))),
+                             bounds.minGain, bounds.maxGain);
+        return true;
+    }
 
     template<typename Write>
     State update(const uint8_t* raw, size_t len, unsigned w, unsigned h,
-                 unsigned stride, bool greenOnDiagonal, Write write) {
+                 unsigned stride, raw10_bayer pattern, Write write) {
         if (current == State::Disabled || current == State::Failed) return current;
         if (!raw || !w || !h || w > 8192 || h > 8192 || (w & 3) || (h & 1) ||
             stride < w/4*5 || stride > 16384 || len != size_t(stride)*h)
@@ -127,98 +187,99 @@ class OmniExposure {
         // Sparse center-weighted 10-bit green-site average (subtracts ~64 pedestal).
         uint64_t sum = 0;
         unsigned weight = 0, clipped = 0;
+        const bool quad = raw10_is_quad(pattern);
+        const raw10_bayer order = raw10_order(pattern);
+        const bool greenOnDiagonal = order == RAW10_GBRG || order == RAW10_GRBG;
+        // Green sites: (0,1)/(1,0) for RGGB/BGGR, (0,0)/(1,1) for GBRG/GRBG.
+        const size_t ia = raw10_place(greenOnDiagonal ? 0 : 1, quad);
+        const size_t ib = raw10_place(greenOnDiagonal ? 1 : 0, quad);
+        const size_t down = raw10_place(1, quad) * stride;
         for (unsigned y = 0; y < h; y += 16) {
             for (unsigned x = 0; x < w; x += 16) {
                 const auto *a = raw + size_t(y)*stride + (x/4)*5;
-                const auto *b = a + stride;
-                // Green sites: (0,1)/(1,0) for RGGB/BGGR, (0,0)/(1,1) for GBRG/GRBG.
-                unsigned g1 = greenOnDiagonal ? (unsigned(a[0]) << 2) | (a[4] & 3)
-                                              : (unsigned(a[1]) << 2) | ((a[4] >> 2) & 3);
-                unsigned g2 = greenOnDiagonal ? (unsigned(b[1]) << 2) | ((b[4] >> 2) & 3)
-                                              : (unsigned(b[0]) << 2) | (b[4] & 3);
+                const auto *b = a + down;
+                unsigned g1 = (unsigned(a[ia]) << 2) | ((a[4] >> (2 * ia)) & 3);
+                unsigned g2 = (unsigned(b[ib]) << 2) | ((b[4] >> (2 * ib)) & 3);
                 unsigned factor = x >= w/4 && x < 3*w/4 && y >= h/4 && y < 3*h/4 ? 2 : 1;
                 sum += factor * (g1 + g2);
                 weight += 2 * factor;
                 clipped += factor * ((g1 >= 1004) + (g2 >= 1004));
             }
         }
-        unsigned mean = unsigned((sum + weight/2)/weight);
-        {
-            const unsigned signal = mean > 68 ? mean - 64 : 4;
-            needValue = double(lines) * gainX(gainCode) * 201.0 / signal /
-                        std::max(1, bounds.maxLines);
-        }
-        // Slightly tighter natural target band around 270 (10-bit raw incl. black pedestal).
-        bool bright = mean > 340 || (mean > 250 && clipped*25 > weight);
-        bool dim = mean < 200 && clipped*25 <= weight;
-        int target = 265;
-        int value = 0;
-        Control ctrl = Control::Lines;
+        const double signal = std::max(0.5, static_cast<double>(sum) / weight - 64.0);
+        const double share = static_cast<double>(clipped) / weight;
 
-        if (bright && gainCode > bounds.minGain) {
-            ctrl = Control::Gain;
-            if (sensorId == 1) {
-                // IMX471: gain = 1024 / (1024 - code)
-                double curG = 1024.0 / (1024.0 - gainCode);
-                double nextG = std::max(1.0, curG * target / std::max(1, int(mean)));
-                value = int(1024.0 - 1024.0 / nextG + 0.5);
-            } else if (sensorId == 0) {
-                // HI846: gain = 1 + code/16, step 8
-                double curG = 1.0 + gainCode / 16.0;
-                double nextG = std::max(1.0, curG * target / std::max(1, int(mean)));
-                value = int(((nextG - 1.0) * 16.0) + 4.0) / 8 * 8;
-            } else {
-                value = gainCode * target / std::max(1, int(mean));
+        // New settings show in a frame two to four later. Which one it is, its
+        // brightness tells; without a clear change, time does. A clipped picture
+        // shows less than the whole change, but it does get darker.
+        if (pending) {
+            ++age;
+            const double change = std::log(totalOf(lines, gainCode) / totalOf(liveLines, liveGain));
+            const double seen = std::log(signal / lastSignal);
+            const bool arrived =
+                    std::fabs(change) <= 0.2 ? age >= kUsualLatency
+                    : lastShare >= 0.04 && change < 0.0
+                            ? seen < std::max(-0.15, 0.35 * change)
+                            : std::fabs(seen - change) < 0.35 * std::fabs(change);
+            if (!arrived && age < kLongestLatency) {
+                lastSignal = signal;
+                lastShare = share;
+                return current = State::Searching;
             }
-            value = std::clamp(value, bounds.minGain, bounds.maxGain);
-            if (value == gainCode && gainCode > bounds.minGain)
-                value = std::max(bounds.minGain, gainCode - bounds.gainStep);
-        } else if (bright && lines > 4) {
-            value = std::clamp(lines * target / std::max(1, int(mean)), 4, bounds.maxLines);
-            if (value == lines && lines > 4) value = std::max(4, lines - 8);
-        } else if (dim && lines < bounds.maxLines) {
-            value = std::clamp(lines * target / std::max(100, int(mean)), 4, bounds.maxLines);
-            if (value == lines && lines < bounds.maxLines) value = bounds.maxLines;
-        } else if (dim && gainCode < bounds.maxGain) {
-            ctrl = Control::Gain;
-            if (sensorId == 1) {
-                double curG = 1024.0 / (1024.0 - gainCode);
-                double nextG = std::min(16.0, curG * target / std::max(100, int(mean)));
-                value = int(1024.0 - 1024.0 / nextG + 0.5);
-            } else if (sensorId == 0) {
-                double curG = 1.0 + gainCode / 16.0;
-                double nextG = std::min(16.0, curG * target / std::max(100, int(mean)));
-                value = int(((nextG - 1.0) * 16.0) + 4.0) / 8 * 8;
-            } else {
-                value = gainCode * target / std::max(100, int(mean));
-            }
-            value = std::clamp(value, bounds.minGain, bounds.maxGain);
-            if (value == gainCode && gainCode < bounds.maxGain)
-                value = std::min(bounds.maxGain, gainCode + bounds.gainStep);
-        } else {
-            // At a limit (a dark scene at the longest exposure and highest
-            // gain, or a bright one at the shortest and lowest) AE can do no
-            // more: that is settled too, else a dark scene never converges.
-            const bool off = bright || dim || mean < 190;
-            const bool pinned = bright ? lines <= 4 && gainCode <= bounds.minGain
-                                       : lines >= bounds.maxLines && gainCode >= bounds.maxGain;
-            if (off && !pinned) stable = 0;
-            else stable = std::min(2u, stable + 1);
-            skip = 2;
-            return current = stable >= 2 ? State::Stable : State::Searching;
+            pending = false;
+            liveLines = lines;
+            liveGain = gainCode;
         }
-        if (!write(ctrl, value)) return current = State::Failed;
-        if (ctrl == Control::Gain) gainCode = value;
-        else lines = value;
+        lastSignal = signal;
+        lastShare = share;
+
+        // One step to the target: what the scene needs is known from the frame and
+        // its exposure. Of a clipped frame only that it is a lot too bright.
+        const double live = totalOf(liveLines, liveGain);
+        const double evScale = std::pow(2.0, evSteps / 3.0);
+        const double target = std::min(kTarget * evScale, 536.0);
+        double ratio = target / signal;
+        if (share > 0.04 && signal > 0.92 * target)
+            ratio = std::min(ratio, share > 0.5 ? 0.125 : share > 0.25 ? 0.25 : share > 0.1 ? 0.5 : 0.71);
+        ratio = std::clamp(ratio, 1.0 / 16, 16.0);
+        needValue = live * ratio / evScale / std::max(1, bounds.maxLines);
+
+        // A settled exposure stays until the scene has clearly changed: the
+        // digital gain takes up the small differences.
+        const bool good = current == State::Stable ? ratio > 0.72 && ratio < 1.45
+                                                   : ratio > 0.87 && ratio < 1.15;
+        int newLines = lines, newGain = gainCode;
+        if (!good) plan(live * ratio * timingForSensor(sensorId).lineNs, 0, newLines, newGain);
+        if (good || (newLines == lines && newGain == gainCode)) {
+            stable = std::min(2u, stable + 1);  // also at a limit: no more can be done
+            return current = stable >= 2 || current == State::Stable ? State::Stable : State::Searching;
+        }
+        if (newLines != lines && !write(Control::Lines, newLines)) return current = State::Failed;
+        lines = newLines;
+        if (newGain != gainCode && !write(Control::Gain, newGain)) return current = State::Failed;
+        gainCode = newGain;
+        pending = true;
+        age = 0;
         stable = 0;
-        skip = 3;
         return current = State::Searching;
     }
 
   private:
     // Analogue gain of a code, as a multiple of 1x.
     double gainX(int code) const { return gainXForSensor(sensorId, code); }
+    // Exposure in lines at 1x gain.
+    double totalOf(int l, int code) const { return std::max(1, l) * gainX(code); }
+    // The wanted mean of the green pixels, in RAW codes above black.
+    static constexpr double kTarget = 201.0;
+    // Frames from writing the sensor's controls to a frame made with them.
+    static constexpr unsigned kUsualLatency = 3, kLongestLatency = 5;
+    // What the frame metered last was made with, and whether newer settings are on their way.
+    int liveLines = 0, liveGain = 0;
+    bool pending = false;
+    unsigned age = 0;
+    double lastSignal = 1.0, lastShare = 0.0;
     double needValue = -1.0;
+    int evSteps = 0;
     Limits bounds{};
     int lines = 0, gainCode = 0, sensorId = -1;
     unsigned skip = 0, stable = 0;

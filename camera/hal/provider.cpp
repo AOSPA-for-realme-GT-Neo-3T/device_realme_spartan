@@ -10,7 +10,10 @@
 #include "AutofocusTest.h"
 #include "Flash.h"
 #include "FlashTest.h"
+#include <aidl/android/hardware/camera/common/CameraMetadataType.h>
 #include <aidl/android/hardware/camera/common/TorchModeStatus.h>
+#include <system/camera_metadata.h>
+#include <system/camera_vendor_tags.h>
 #include "convert.h"
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
@@ -45,9 +48,75 @@ static void configure(ExternalCameraConfig& c,int id) {
     c.maxJpegBufSize=std::max<int32_t>(6*1024*1024,static_cast<int32_t>(m.width*m.height/2*3));
 }
 
+static const uint32_t kVendorTagIds[] = {
+    ExternalCameraDevice::kTagQcomLogicalCameraType,
+    ExternalCameraDevice::kTagOplusLogicalCameraType,
+    ExternalCameraDevice::kTagManualWbMode,
+    ExternalCameraDevice::kTagManualWbKelvin,
+    ExternalCameraDevice::kTagManualWbRange,
+    ExternalCameraDevice::kTagAwbCct,
+};
+static constexpr char kManualWbSection[] = "org.codeaurora.qcamera3.manualWB";
+static constexpr char kAwbCctSection[] = "com.qti.stats.awbwrapper";
+
+static const char* manualWbTagName(uint32_t tag) {
+    switch (tag) {
+    case ExternalCameraDevice::kTagManualWbMode: return "partial_mwb_mode";
+    case ExternalCameraDevice::kTagManualWbKelvin: return "color_temperature";
+    case ExternalCameraDevice::kTagManualWbRange: return "color_temperature_range";
+    case ExternalCameraDevice::kTagAwbCct: return "AWBCCT";
+    default: return nullptr;
+    }
+}
+
+static int vtGetTagCount(const vendor_tag_ops_t*) {
+    return static_cast<int>(std::size(kVendorTagIds));
+}
+
+static void vtGetAllTags(const vendor_tag_ops_t*, uint32_t* tagArray) {
+    if (!tagArray) return;
+    for (size_t i = 0; i < std::size(kVendorTagIds); ++i) tagArray[i] = kVendorTagIds[i];
+}
+
+static const char* vtGetSectionName(const vendor_tag_ops_t*, uint32_t tag) {
+    if (tag == ExternalCameraDevice::kTagQcomLogicalCameraType)
+        return "org.codeaurora.qcamera3.logicalCameraType";
+    if (tag == ExternalCameraDevice::kTagOplusLogicalCameraType)
+        return "com.oplus.logical.camera";
+    if (tag == ExternalCameraDevice::kTagAwbCct) return kAwbCctSection;
+    if (manualWbTagName(tag)) return kManualWbSection;
+    return nullptr;
+}
+
+static const char* vtGetTagName(const vendor_tag_ops_t*, uint32_t tag) {
+    if (tag == ExternalCameraDevice::kTagQcomLogicalCameraType) return "logical_camera_type";
+    if (tag == ExternalCameraDevice::kTagOplusLogicalCameraType) return "type";
+    return manualWbTagName(tag);
+}
+
+static int vtGetTagType(const vendor_tag_ops_t*, uint32_t tag) {
+    if (tag == ExternalCameraDevice::kTagQcomLogicalCameraType ||
+        tag == ExternalCameraDevice::kTagOplusLogicalCameraType || manualWbTagName(tag))
+        return TYPE_INT32;
+    return -1;
+}
+
+static const vendor_tag_ops_t kVendorTagOps = {
+    .get_tag_count = vtGetTagCount,
+    .get_all_tags = vtGetAllTags,
+    .get_section_name = vtGetSectionName,
+    .get_tag_name = vtGetTagName,
+    .get_tag_type = vtGetTagType,
+};
+
+static void registerVendorTagOps() {
+    set_camera_metadata_vendor_ops(&kVendorTagOps);
+}
+
 // Exercises the real AIDL metadata and stream checks without registering a
 // service, touching a camera or opening any client-supplied path.
 static int checkMetadata() {
+    registerVendorTagOps();
     namespace device=::aidl::android::hardware::camera::device;
     namespace graphics=::aidl::android::hardware::graphics::common;
     for (int present=0; present<16; ++present) {
@@ -84,6 +153,25 @@ static int checkMetadata() {
     const bool led=camss::FlashLed::instance().available();
     printf("%s flash LED %s\n",led ? "PASS" : "NOTE",
            led ? camss::FlashLed::instance().name().c_str() : "not found: no flash reported");
+    auto checkCommonChars = [&](const camera_metadata_t* raw, bool logicalRear) -> int {
+        camera_metadata_ro_entry ce{};
+        if (find_camera_metadata_ro_entry(raw, ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &ce) ||
+            ce.count != 1 || !(ce.data.f[0] >= 0.0f) ||
+            (logicalRear ? ce.data.f[0] <= 0.0f : false)) return 101;
+        bool hasHfKey = false;
+        if (find_camera_metadata_ro_entry(raw, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, &ce))
+            return 102;
+        for (size_t i = 0; i < ce.count; ++i) {
+            if (ce.data.i32[i] == ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE) hasHfKey = true;
+        }
+        if (!hasHfKey) return 103;
+        const int32_t wantType = logicalRear ? 2 : 0;
+        if (find_camera_metadata_ro_entry(raw, ExternalCameraDevice::kTagQcomLogicalCameraType, &ce) ||
+            ce.count != 1 || ce.data.i32[0] != wantType) return 104;
+        if (find_camera_metadata_ro_entry(raw, ExternalCameraDevice::kTagOplusLogicalCameraType, &ce) ||
+            ce.count != 1 || ce.data.i32[0] != wantType) return 105;
+        return 0;
+    };
     for (int id=0; id<4; ++id) {
         auto c=ExternalCameraConfig::loadFromCfg();
         configure(c,id);
@@ -94,6 +182,7 @@ static int checkMetadata() {
         const auto* raw=reinterpret_cast<const camera_metadata_t*>(chars.metadata.data());
         size_t size=chars.metadata.size();
         if (validate_camera_metadata_structure(raw,&size)) return 3;
+        if (const int cr = checkCommonChars(raw, false)) return cr;
         camera_metadata_ro_entry entry{};
         if (find_camera_metadata_ro_entry(raw,ANDROID_LENS_FACING,&entry) || entry.count!=1 ||
             entry.data.u8[0]!=(id==1 ? ANDROID_LENS_FACING_FRONT : ANDROID_LENS_FACING_BACK)) return 4;
@@ -131,15 +220,19 @@ static int checkMetadata() {
         printf("PASS %s%ux%u synthetic RAW10 and truncated frame rejection\n",
                m.sensor,m.width,m.height);
         {
-            // Full-size stills: a flat colour field must give exactly the
-            // preview path's colour (proves the Bayer phase), and a truncated
-            // frame must be rejected.
-            const unsigned rx=(m.pattern==RAW10_BGGR || m.pattern==RAW10_GRBG) ? 1 : 0;
-            const unsigned ry=(m.pattern==RAW10_BGGR || m.pattern==RAW10_GBRG) ? 1 : 0;
+            // Full-size stills: a flat colour field must give the preview
+            // path's colour (proves the Bayer phase; one code apart at most, as
+            // the shading gain is taken per chroma sample and those differ in
+            // size), and a truncated frame must be rejected.
+            const raw10_bayer order=raw10_order(m.pattern);
+            const bool quad=raw10_is_quad(m.pattern);
+            const unsigned rx=(order==RAW10_BGGR || order==RAW10_GRBG) ? 1 : 0;
+            const unsigned ry=(order==RAW10_BGGR || order==RAW10_GBRG) ? 1 : 0;
             std::vector<uint8_t> field(m.height*m.stride, 0);
             for (unsigned yy=0; yy<m.height; ++yy) {
                 for (unsigned x=0; x<m.width; ++x) {
-                    const bool red=(x&1)==rx && (yy&1)==ry, blue=(x&1)!=rx && (yy&1)!=ry;
+                    const size_t bx=raw10_place(x,quad), by=raw10_place(yy,quad);
+                    const bool red=(bx&1)==rx && (by&1)==ry, blue=(bx&1)!=rx && (by&1)!=ry;
                     const unsigned v=red ? 600 : blue ? 170 : 330;
                     uint8_t* g=field.data()+yy*m.stride+x/4*5;
                     g[x&3]=static_cast<uint8_t>(v>>2);
@@ -160,7 +253,9 @@ static int checkMetadata() {
                     std::chrono::steady_clock::now()-t0).count();
             const size_t f=(m.height/2)*m.width+m.width/2, fc=(m.height/4)*(m.width/2)+m.width/4;
             const size_t p=(h/2)*w+w/2, pc=(h/4)*(w/2)+w/4;
-            if (fy[f]!=y[p] || fcb[fc]!=cb[pc] || fcr[fc]!=cr[pc] || fcr[fc]<=128) return 24;
+            auto differ=[](int a, int b) { return a-b>1 || b-a>1; };
+            if (differ(fy[f],y[p]) || differ(fcb[fc],cb[pc]) || differ(fcr[fc],cr[pc]) ||
+                fcr[fc]<=128) return 24;
             printf("PASS %s%ux%u full-size demosaic matches preview colour (Y%u Cb%u Cr%u), %lld ms\n",
                    m.sensor,m.width,m.height,fy[f],fcb[fc],fcr[fc],ms);
         }
@@ -243,15 +338,16 @@ static int checkMetadata() {
                                 cb.data(),cr.data(),w/2) || y[0]<210 || y.back()<210) return 16;
             int changes=0;
             auto state=ae.update(packed.data(),packed.size(),m.width,m.height,m.stride,
-                m.pattern==RAW10_GBRG || m.pattern==RAW10_GRBG,
+                m.pattern,
                 [&](camss::OmniExposure::Control ctrl,int value) {
                     ++changes;
-                    return id==MAIN ? (ctrl==camss::OmniExposure::Control::Gain &&
-                            value>=limits.minGain && value<limits.startGain) :
-                            (ctrl==camss::OmniExposure::Control::Lines &&
-                             value>=4 && value<limits.startLines);
+                    return ctrl==camss::OmniExposure::Control::Gain ?
+                            value>=limits.minGain && value<limits.startGain :
+                            value>=4 && value<limits.startLines;
                 });
-            if (state!=camss::OmniExposure::State::Searching || changes!=1) return 17;
+            // One step down, in time and gain at once
+            if (state!=camss::OmniExposure::State::Searching || !changes || changes>2 ||
+                ae.exposureLines()>=limits.startLines) return 17;
             printf("PASS %swhite RAW renders bright and reduces exposure\n",m.sensor);
         }
         device::StreamConfiguration config{};
@@ -335,7 +431,7 @@ static int checkMetadata() {
             // Test raw10_unpack_raw16 bit accuracy + padded stride + bounds check.
             const size_t padStrideBytes = (m.width * 2 + 128);
             std::vector<uint8_t> rawIn(m.height * m.stride, 0);
-            for (unsigned yy=0; yy<2; ++yy) {
+            for (unsigned yy=0; yy<4; ++yy) {
                 uint8_t* row = rawIn.data() + yy * m.stride;
                 const unsigned vals[4] = {1023u, 513u, 64u, 255u};
                 row[0] = static_cast<uint8_t>(vals[0] >> 2);
@@ -348,15 +444,16 @@ static int checkMetadata() {
             std::vector<uint8_t> rawOut(m.height * padStrideBytes, 0xaa);
             const size_t padTail = m.stride - (m.width / 4 * 5);
             if (raw10_unpack_raw16(rawIn.data(), rawIn.size() - padTail - 1, m.stride, m.width, m.height,
-                                   reinterpret_cast<uint16_t*>(rawOut.data()), rawOut.size(),
+                                   m.pattern, reinterpret_cast<uint16_t*>(rawOut.data()), rawOut.size(),
                                    padStrideBytes)) return 97;
             if (!raw10_unpack_raw16(rawIn.data(), rawIn.size(), m.stride, m.width, m.height,
-                                    reinterpret_cast<uint16_t*>(rawOut.data()), rawOut.size(),
+                                    m.pattern, reinterpret_cast<uint16_t*>(rawOut.data()), rawOut.size(),
                                     padStrideBytes)) return 98;
             const auto* p0 = reinterpret_cast<const uint16_t*>(rawOut.data());
             const auto* p1 = reinterpret_cast<const uint16_t*>(rawOut.data() + padStrideBytes);
-            if (p0[0]!=1023 || p0[1]!=513 || p0[2]!=64 || p0[3]!=255 ||
-                p1[0]!=1023 || p1[1]!=513 || p1[2]!=64 || p1[3]!=255 ||
+            const size_t one=raw10_place(1,raw10_is_quad(m.pattern)), two=one^3;
+            if (p0[0]!=1023 || p0[one]!=513 || p0[two]!=64 || p0[3]!=255 ||
+                p1[0]!=1023 || p1[one]!=513 || p1[two]!=64 || p1[3]!=255 ||
                 rawOut[m.width*2]!=0xaa) return 99;
             // Verify ISO <-> gain round-trip bounds for this sensor.
             const auto tm = camss::OmniExposure::timingForSensor(id);
@@ -375,6 +472,27 @@ static int checkMetadata() {
         jpeg.width=8192;
         if (!dev->isStreamCombinationSupported(config,&ok).isOk() || ok) return 7;
         printf("PASS camera %d metadata, facing, orientation, preview and JPEG combinations\n",id);
+    }
+    {
+        auto c = ExternalCameraConfig::loadFromCfg();
+        configure(c, MAIN);
+        c.isLogicalRear = true;
+        c.minZoom = 0.6f;
+        auto dev = ndk::SharedRefBase::make<ExternalCameraDevice>("/dev/null", c, 4);
+        device::CameraMetadata chars;
+        if (!dev->getCameraCharacteristics(&chars).isOk() || chars.metadata.empty()) return 106;
+        const auto* raw = reinterpret_cast<const camera_metadata_t*>(chars.metadata.data());
+        size_t size = chars.metadata.size();
+        if (validate_camera_metadata_structure(raw, &size)) return 107;
+        if (const int cr = checkCommonChars(raw, true)) return 10 + cr;
+        puts("PASS logical rear SAT camera 4 metadata, hyperfocal distance, and logical_camera_type=2");
+    }
+    {
+        const auto prov = ndk::SharedRefBase::make<ExternalCameraProvider>();
+        std::vector<VendorTagSection> sections;
+        if (!prov->getVendorTags(&sections).isOk() || sections.size() != 4 ||
+            sections[2].tags.size() != 3 || sections[3].tags.size() != 1) return 120;
+        puts("PASS vendor tags declared (qcom + oplus logical_camera_type, manualWB, AWBCCT)");
     }
     return 0;
 }
@@ -445,7 +563,45 @@ ndk::ScopedAStatus ExternalCameraProvider::setCallback(const std::shared_ptr<ICa
     return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus ExternalCameraProvider::getVendorTags(std::vector<VendorTagSection>* out) {
+    using ::aidl::android::hardware::camera::common::CameraMetadataType;
+    using ::aidl::android::hardware::camera::common::VendorTag;
     out->clear();
+    out->push_back(VendorTagSection{
+            .sectionName = "org.codeaurora.qcamera3.logicalCameraType",
+            .tags = {VendorTag{
+                    .tagId = static_cast<int32_t>(ExternalCameraDevice::kTagQcomLogicalCameraType),
+                    .tagName = "logical_camera_type",
+                    .tagType = CameraMetadataType::INT32,
+            }},
+    });
+    out->push_back(VendorTagSection{
+            .sectionName = "com.oplus.logical.camera",
+            .tags = {VendorTag{
+                    .tagId = static_cast<int32_t>(ExternalCameraDevice::kTagOplusLogicalCameraType),
+                    .tagName = "type",
+                    .tagType = CameraMetadataType::INT32,
+            }},
+    });
+    VendorTagSection wb;
+    wb.sectionName = kManualWbSection;
+    for (uint32_t tag : {ExternalCameraDevice::kTagManualWbMode,
+                         ExternalCameraDevice::kTagManualWbKelvin,
+                         ExternalCameraDevice::kTagManualWbRange}) {
+        VendorTag t;
+        t.tagId = static_cast<int32_t>(tag);
+        t.tagName = manualWbTagName(tag);
+        t.tagType = CameraMetadataType::INT32;
+        wb.tags.push_back(t);
+    }
+    out->push_back(wb);
+    out->push_back(VendorTagSection{
+            .sectionName = kAwbCctSection,
+            .tags = {VendorTag{
+                    .tagId = static_cast<int32_t>(ExternalCameraDevice::kTagAwbCct),
+                    .tagName = manualWbTagName(ExternalCameraDevice::kTagAwbCct),
+                    .tagType = CameraMetadataType::INT32,
+            }},
+    });
     return ndk::ScopedAStatus::ok();
 }
 ndk::ScopedAStatus ExternalCameraProvider::getCameraIdList(std::vector<std::string>* out) {
@@ -477,6 +633,7 @@ ndk::ScopedAStatus ExternalCameraProvider::isConcurrentStreamCombinationSupporte
 int main(int argc,char** argv) {
     // A dumpsys reader that stops early must not kill the provider.
     signal(SIGPIPE, SIG_IGN);
+    android::hardware::camera::provider::implementation::registerVendorTagOps();
     if (argc==2 && std::string(argv[1])=="--check-metadata")
         return android::hardware::camera::provider::implementation::checkMetadata();
     if (argc==2 && std::string(argv[1])=="--check-gpu")

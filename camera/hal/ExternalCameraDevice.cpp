@@ -23,6 +23,7 @@
 #include "Flash.h"
 
 #include <aidl/android/hardware/camera/common/Status.h>
+#include <cmath>
 #include <convert.h>
 #include <linux/videodev2.h>
 #include <regex>
@@ -240,7 +241,8 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int) {
     mCroppingType = VERTICAL;
     // HAL outputs, all derived from a single fixed RAW10 mode per camera.
     auto add = [&](int w, int h) {
-        if (w > static_cast<int>(m.width/2) || h > static_cast<int>(m.height/2)) return;
+        // A little more than the frame has is fine, as for the 2400 of the screen.
+        if (w * 20 > static_cast<int>(m.width/2) * 21 || h > static_cast<int>(m.height/2)) return;
         mSupportedFormats.push_back({w, h, m.fourcc, {{1, 30}}});
     };
     add(320,240);
@@ -250,6 +252,13 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int) {
     add(960,540);
     add(1024,768);
     add(1280,720);
+    if (m.width!=1600) {  // the photo ratios 1:1 and full screen
+        add(720,720);
+        add(1080,1080);
+        add(1440,1440);
+        add(1600,720);
+        add(2400,1080);
+    }
     add(1440,1080);
     add(1600,1200);
     add(1920,1080);
@@ -342,6 +351,7 @@ status_t ExternalCameraDevice::initAvailableCapabilities(
         if (mCfg.isLogicalRear) {
             availableCapabilities.push_back(
                     ANDROID_REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA);
+            availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);
         } else {
             availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);
             availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
@@ -376,8 +386,16 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const uint8_t videoStabilizationMode = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
     UPDATE(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, &videoStabilizationMode, 1);
 
-    const uint8_t awbAvailableMode = ANDROID_CONTROL_AWB_MODE_AUTO;
-    UPDATE(ANDROID_CONTROL_AWB_AVAILABLE_MODES, &awbAvailableMode, 1);
+    // Fixed light sources from the sensors' calibration, see whiteControl().
+    const uint8_t awbModes[] = {ANDROID_CONTROL_AWB_MODE_AUTO,
+                                ANDROID_CONTROL_AWB_MODE_INCANDESCENT,
+                                ANDROID_CONTROL_AWB_MODE_FLUORESCENT,
+                                ANDROID_CONTROL_AWB_MODE_DAYLIGHT,
+                                ANDROID_CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+                                ANDROID_CONTROL_AWB_MODE_SHADE};
+    UPDATE(ANDROID_CONTROL_AWB_AVAILABLE_MODES, awbModes, ARRAY_SIZE(awbModes));
+    const int32_t wbRange[] = {RAW10_MIN_KELVIN, RAW10_MAX_KELVIN};
+    UPDATE(kTagManualWbRange, wbRange, ARRAY_SIZE(wbRange));
 
     const bool flash = hasFlash();
     const uint8_t aeModes[] = {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON,
@@ -393,8 +411,9 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
            ARRAY_SIZE(controlAvailableModes));
 
     // android.edge
-    const uint8_t edgeMode = ANDROID_EDGE_MODE_OFF;
-    UPDATE(ANDROID_EDGE_AVAILABLE_EDGE_MODES, &edgeMode, 1);
+    const uint8_t edgeModes[] = {ANDROID_EDGE_MODE_OFF, ANDROID_EDGE_MODE_FAST,
+                                 ANDROID_EDGE_MODE_HIGH_QUALITY};
+    UPDATE(ANDROID_EDGE_AVAILABLE_EDGE_MODES, edgeModes, ARRAY_SIZE(edgeModes));
 
     // android.flash
     const uint8_t flashInfo =
@@ -425,9 +444,24 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     UPDATE(ANDROID_JPEG_MAX_SIZE, &jpegMaxSize, 1);
 
     // The main camera's contrast AF drives its VCM; the others are fixed focus.
+    const camss::Optics lens = camss::optics(mCfg.cameraIdOffset);
     const float minimumFocus =
             camss::hasFocusLens(mCfg.cameraIdOffset) ? camss::kMinFocusDiopters : 0.0f;
     UPDATE(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &minimumFocus, 1);
+    // Hyperfocal distance in diopters (1 / H), using CoC = sensor diagonal / 1500.
+    // Fixed-focus cameras report 0.0f per Camera2 spec.
+    float hyperfocalDiopters = 0.0f;
+    if (camss::hasFocusLens(mCfg.cameraIdOffset) && lens.focalMm > 0.0f && lens.aperture > 0.0f) {
+        const float diagMm = std::hypot(lens.widthMm, lens.heightMm);
+        const float cocMm = diagMm / 1500.0f;
+        if (cocMm > 0.0f) {
+            const float hyperfocalM = (lens.focalMm * lens.focalMm) / (lens.aperture * cocMm * 1000.0f);
+            if (hyperfocalM > 0.0f) {
+                hyperfocalDiopters = std::clamp(1.0f / hyperfocalM, 0.0f, camss::kMinFocusDiopters);
+            }
+        }
+    }
+    UPDATE(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &hyperfocalDiopters, 1);
     // android.lens
     const uint8_t focusDistanceCalibration =
             ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
@@ -435,12 +469,10 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
 
     const uint8_t opticalStabilizationMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
-
-    const camss::Optics lens = camss::optics(mCfg.cameraIdOffset);
     if (mCfg.isLogicalRear) {
-        const float focalLengths[] = {1.35f, 1.81f, 4.71f};
+        const float focalLengths[] = {1.35f, 4.71f};
         UPDATE(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, focalLengths, ARRAY_SIZE(focalLengths));
-        const uint8_t physIds[] = {'0', '\0', '2', '\0', '3', '\0'};
+        const uint8_t physIds[] = {'0', '\0', '2', '\0'};
         UPDATE(ANDROID_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, physIds, ARRAY_SIZE(physIds));
         const uint8_t syncType = ANDROID_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_APPROXIMATE;
         UPDATE(ANDROID_LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE, &syncType, 1);
@@ -455,9 +487,13 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     UPDATE(ANDROID_LENS_FACING, &facing, 1);
 
     // android.noiseReduction
-    const uint8_t noiseReductionMode = ANDROID_NOISE_REDUCTION_MODE_OFF;
-    UPDATE(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, &noiseReductionMode, 1);
-    UPDATE(ANDROID_NOISE_REDUCTION_MODE, &noiseReductionMode, 1);
+    const uint8_t noiseReductionModes[] = {ANDROID_NOISE_REDUCTION_MODE_OFF,
+                                           ANDROID_NOISE_REDUCTION_MODE_FAST,
+                                           ANDROID_NOISE_REDUCTION_MODE_HIGH_QUALITY};
+    UPDATE(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, noiseReductionModes,
+           ARRAY_SIZE(noiseReductionModes));
+    const uint8_t noiseReductionDefault = ANDROID_NOISE_REDUCTION_MODE_FAST;
+    UPDATE(ANDROID_NOISE_REDUCTION_MODE, &noiseReductionDefault, 1);
 
     const int32_t partialResultCount = 1;
     UPDATE(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, &partialResultCount, 1);
@@ -538,11 +574,11 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const auto& rawMode = camss::mode(sensorId);
     const auto timing = camss::OmniExposure::timingForSensor(sensorId);
     uint8_t cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB;
-    switch (rawMode.pattern) {
+    switch (raw10_order(rawMode.pattern)) {
         case RAW10_RGGB: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB; break;
         case RAW10_GRBG: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG; break;
         case RAW10_GBRG: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG; break;
-        case RAW10_BGGR: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR; break;
+        default: cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR; break;
     }
     UPDATE(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, &cfa, 1);
 
@@ -595,6 +631,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
                                             ANDROID_CONTROL_MODE,
                                             ANDROID_CONTROL_SCENE_MODE,
                                             ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
+                                            ANDROID_EDGE_MODE,
                                             ANDROID_FLASH_MODE,
                                             ANDROID_JPEG_ORIENTATION,
                                             ANDROID_JPEG_QUALITY,
@@ -615,6 +652,9 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
         availableRequestKeys.push_back(ANDROID_CONTROL_AF_REGIONS);
         availableRequestKeys.push_back(ANDROID_LENS_FOCUS_DISTANCE);
     }
+    availableRequestKeys.push_back(static_cast<int32_t>(kTagManualWbMode));
+    availableRequestKeys.push_back(static_cast<int32_t>(kTagManualWbKelvin));
+    availableRequestKeys.push_back(static_cast<int32_t>(kTagAwbCct));
     UPDATE(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, availableRequestKeys.data(),
            availableRequestKeys.size());
 
@@ -637,6 +677,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
                                            ANDROID_CONTROL_MODE,
                                            ANDROID_CONTROL_SCENE_MODE,
                                            ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
+                                           ANDROID_EDGE_MODE,
                                            ANDROID_FLASH_MODE,
                                            ANDROID_FLASH_STATE,
                                            ANDROID_JPEG_ORIENTATION,
@@ -681,6 +722,12 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
         characteristicsKeys.push_back(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
         characteristicsKeys.push_back(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL);
     }
+    characteristicsKeys.push_back(static_cast<int32_t>(kTagManualWbRange));
+    // OplusCamera CameraConstant: LOGIC_CAMERA_TYPE_SINGLE=0, LOGIC_CAMERA_TYPE_SAT=2.
+    const int32_t logicalCameraType = mCfg.isLogicalRear ? 2 : 0;
+    UPDATE(kTagQcomLogicalCameraType, &logicalCameraType, 1);
+    UPDATE(kTagOplusLogicalCameraType, &logicalCameraType, 1);
+
     UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, characteristicsKeys.data(),
            characteristicsKeys.size());
 
@@ -699,10 +746,10 @@ status_t ExternalCameraDevice::initCameraControlsCharsKeys(
     // android.control
     // No AE compensation support for now.
     // TODO: V4L2_CID_EXPOSURE_BIAS
-    const int32_t controlAeCompensationRange[] = {0, 0};
+    const int32_t controlAeCompensationRange[] = {-6, 6};
     UPDATE(ANDROID_CONTROL_AE_COMPENSATION_RANGE, controlAeCompensationRange,
            ARRAY_SIZE(controlAeCompensationRange));
-    const camera_metadata_rational_t controlAeCompensationStep[] = {{0, 1}};
+    const camera_metadata_rational_t controlAeCompensationStep[] = {{1, 3}};
     UPDATE(ANDROID_CONTROL_AE_COMPENSATION_STEP, controlAeCompensationStep,
            ARRAY_SIZE(controlAeCompensationStep));
 
@@ -724,7 +771,7 @@ status_t ExternalCameraDevice::initCameraControlsCharsKeys(
     // Software AE lock is honored directly in Route::process().
     const uint8_t aeLockAvailable = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
     UPDATE(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &aeLockAvailable, 1);
-    const uint8_t awbLockAvailable = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
+    const uint8_t awbLockAvailable = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
     UPDATE(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awbLockAvailable, 1);
 
     return OK;
@@ -871,15 +918,14 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
         const auto& sensorMode = camss::mode(mCfg.cameraIdOffset);
         const auto timing = camss::OmniExposure::timingForSensor(mCfg.cameraIdOffset);
         // JPEG only: the full sensor mode, demosaiced from RAW on capture.
-        unsigned jw, jh;
-        camss::fullJpegSize(sensorMode, &jw, &jh);
-        const int32_t fw = static_cast<int32_t>(jw), fh = static_cast<int32_t>(jh);
-        streamConfigurations.insert(streamConfigurations.end(),
-                                    {HAL_PIXEL_FORMAT_BLOB, fw, fh, streamConfigTag});
-        minFrameDurations.insert(minFrameDurations.end(),
-                                 {HAL_PIXEL_FORMAT_BLOB, fw, fh, 1000000000LL / 30});
-        stallDurations.insert(stallDurations.end(),
-                              {HAL_PIXEL_FORMAT_BLOB, fw, fh, 1000000000LL});
+        for (const auto& s : camss::stillSizes(sensorMode)) {
+            streamConfigurations.insert(streamConfigurations.end(),
+                                        {HAL_PIXEL_FORMAT_BLOB, s.width, s.height, streamConfigTag});
+            minFrameDurations.insert(minFrameDurations.end(),
+                                     {HAL_PIXEL_FORMAT_BLOB, s.width, s.height, 1000000000LL / 30});
+            stallDurations.insert(stallDurations.end(),
+                                  {HAL_PIXEL_FORMAT_BLOB, s.width, s.height, 1000000000LL});
+        }
         if (!mCfg.isLogicalRear) {
             // RAW16: exact full sensor mode unpacked directly from V4L2 MIPI RAW10.
             const int32_t rw = static_cast<int32_t>(sensorMode.width);

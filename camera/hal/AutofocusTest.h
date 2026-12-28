@@ -186,6 +186,7 @@ inline int autofocusModelTest(unsigned* worstFrames, int* worstError) {
         AutofocusModel m;
         m.flat = true;
         if (!m.until(A::kModePicture, 1u << A::kPassiveUnfocused, 90)) return 51;
+        if (m.af.code() != A::kParkCode) return 51;
         if (m.run(A::kModePicture, A::kTriggerStart) != A::kNotFocusedLocked) return 52;
     }
     {

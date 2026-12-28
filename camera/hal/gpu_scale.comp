@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Crops and scales one 8-bit plane of the ISP's output (bilinear, up to 2:1
+// down), and optionally maps it from full to limited range.
+// Compile (glslangValidator is in prebuilts/mesa-build-dep/bin of the tree):
+//   glslangValidator -V --target-env vulkan1.1 --vn kGpuScaleSpv -o gpu_scale_spv.h gpu_scale.comp
+#version 450
+
+layout(local_size_x = 64, local_size_y = 4) in;
+
+// 16 bytes at a time, see gpu_isp.comp.
+layout(set = 0, binding = 0) uniform usamplerBuffer srcTex;
+layout(std430, set = 0, binding = 1) restrict writeonly buffer DstBuf { uvec4 dst[]; };
+
+layout(push_constant) uniform Params {
+    int srcOff, srcPitch;            // bytes, multiples of 16
+    int loX, hiX, loY, hiY;          // the crop's first and last sample
+    int x0, y0, dx, dy;              // position of the first output sample and step, Q16
+    int dstOff, dstPitch, dstW, dstH;
+    int range;                       // 0: as it is, 1: luma to 16..235, 2: chroma to 16..240
+} p;
+
+// The 48 bytes of row y from byte 16 * first on.
+void loadRow(int y, int first, out uint w[12]) {
+    const int row = (p.srcOff + y * p.srcPitch) >> 4, last = p.hiX >> 4;
+    for (int i = 0; i < 3; ++i) {
+        const uvec4 v = texelFetch(srcTex, row + min(first + i, last));
+        for (int k = 0; k < 4; ++k) w[4 * i + k] = v[k];
+    }
+}
+int byteOf(uint w[12], int i) { return int((w[i >> 2] >> uint((i & 3) * 8)) & 0xffu); }
+
+// One invocation: 16 samples of an output row. With a step of at most 2 they
+// come from at most 48 bytes.
+void main() {
+    const int wx = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
+    if (16 * wx >= p.dstW || r >= p.dstH) return;
+    const int fy = clamp(p.y0 + r * p.dy, p.loY << 16, p.hiY << 16);
+    const int iy = fy >> 16, wy = (fy >> 8) & 255;
+    const int first = clamp(p.x0 + 16 * wx * p.dx, p.loX << 16, p.hiX << 16) >> 20;
+    uint top[12], bot[12];
+    loadRow(iy, first, top);
+    loadRow(min(iy + 1, p.hiY), first, bot);
+    uvec4 words = uvec4(0u);
+    for (int k = 0; k < 16; ++k) {
+        const int fx = clamp(p.x0 + (16 * wx + k) * p.dx, p.loX << 16, p.hiX << 16);
+        const int a = (fx >> 16) - 16 * first, b = min((fx >> 16) + 1, p.hiX) - 16 * first;
+        const int ax = (fx >> 8) & 255;
+        const int t = byteOf(top, a) * (256 - ax) + byteOf(top, b) * ax;
+        const int u = byteOf(bot, a) * (256 - ax) + byteOf(bot, b) * ax;
+        int v = (t * (256 - wy) + u * wy + 32768) >> 16;
+        if (p.range == 1) {
+            v = 16 + (v * 219 + 127) / 255;
+        } else if (p.range == 2) {
+            const int c = v - 128, m = (abs(c) * 224 + 127) / 255;
+            v = 128 + (c < 0 ? -m : m);
+        }
+        words[k >> 2] |= uint(v) << uint(8 * (k & 3));
+    }
+    dst[(p.dstOff + r * p.dstPitch + 16 * wx) >> 4] = words;
+}
