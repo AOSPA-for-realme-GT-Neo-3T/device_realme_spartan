@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bibindasb <bibindasappu1@gmail.com>
+Date: Sat, 26 Dec 2026 12:34:25 +0000
+Subject: [PATCH] msm: Add linear R16 buffers for the camera and the CPU
+
+HAL_PIXEL_FORMAT_RAW16 and Y16 are DRM_FORMAT_R16 in cros_gralloc. The msm
+backend has no combination for it, so that no RAW stream of the camera can
+get a buffer.
+---
+ msm.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/msm.c b/msm.c
+index 32168eb..b2affa2 100644
+--- a/msm.c
++++ b/msm.c
+@@ -278,6 +278,11 @@ static int msm_init(struct driver *drv)
+ 	drv_modify_combination(drv, DRM_FORMAT_YVU420, &LINEAR_METADATA,
+ 			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE);
+ 
++	/* R16 format is used for Android's HAL_PIXEL_FORMAT_RAW16 and Y16. */
++	drv_add_combination(drv, DRM_FORMAT_R16, &LINEAR_METADATA,
++			    BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SW_MASK |
++				BO_USE_LINEAR | BO_USE_GPU_DATA_BUFFER);
++
+ 	/* Android CTS tests require this. */
+ 	drv_add_combination(drv, DRM_FORMAT_BGR888, &LINEAR_METADATA, BO_USE_SW_MASK);
+ 
+-- 
+2.47.3
+
