@@ -69,7 +69,8 @@ static inline unsigned raw10_tone_index(unsigned linear)
  * samples apart (the preview, whose chroma is coarser, runs at most two)
  * that average |diff| <= uv_thresh.
  * denoise_y_thresh applies an edge-preserving 3x3 luma grain filter for
- * |diff| <= thresh, denoise_y_wide a second one with samples 2 apart. */
+ * |diff| <= thresh, denoise_y_wide a second one with samples 2 apart.
+ * video: a full-size frame gets fewer filter passes, for moving pictures. */
 struct raw10_isp {
     const uint8_t *tone; /* RAW10_TONE_N entries */
     const struct raw10_shading *lsc;
@@ -83,6 +84,7 @@ struct raw10_isp {
     int uv_thresh;
     int denoise_y_thresh;
     bool denoise_y_wide;
+    bool video;
 };
 
 /* Colour calibration of one sensor, from the stock tuning (raw10_cal.c). */
@@ -136,6 +138,9 @@ void raw10_ccm(const struct raw10_cal *cal, float mired, float dim, int16_t ccm_
 void raw10_make_shading(const struct raw10_cal *cal, float mired, float strength,
                         struct raw10_shading *out);
 
+/* From the grid of a frame with all rows to that of its rows from top on. */
+void raw10_crop_shading(struct raw10_shading *s, unsigned top, unsigned rows, unsigned all);
+
 bool raw10_to_yuv420(const uint8_t *raw, size_t raw_size, size_t stride,
                      size_t width, size_t height, enum raw10_bayer bayer,
                      const struct raw10_curve *curve, enum yuv420_order order,
@@ -164,7 +169,8 @@ bool raw10_preview_luma_rows(const struct raw10_isp *isp, size_t width, size_t h
  * width x height and u, v are width/2 x height/2 planar, full range.
  * 1. raw10_to_i420_full_rows(): demosaic RAW rows [row0, row1), both even.
  * 2. raw10_full_chroma() on u and on v, and raw10_full_luma_rows() on y with
- *    the preview's stages.
+ *    the preview's stages; with isp->video instead stage 2 if denoise_y_wide
+ *    and stage 3, which denoises and sharpens at once.
  * Within a step, row bands and planes may run in parallel. */
 bool raw10_to_i420_full_rows(const uint8_t *raw, size_t raw_size, size_t stride,
                              size_t width, size_t height, enum raw10_bayer bayer,

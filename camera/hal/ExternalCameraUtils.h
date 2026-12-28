@@ -166,6 +166,7 @@ class V4L2Frame : public Frame {
     int mDmabuf = -1;        // the buffer as a dma-buf (owned by the session), or -1
     int map(uint8_t** data, size_t* dataSize);
     int unmap();
+    int fd() const { return mFd; }  // of the video node the buffer belongs to
 
   private:
     std::mutex mLock;
@@ -245,6 +246,7 @@ struct AeResult {
     std::string activePhysicalId;
     double sceneNs = -1.0;  // exposure the scene needs at 1x gain; < 0: not metered
     double madeNs = -1.0;  // the frame's exposure at 1x gain
+    double lightNs = -1.0;  // the same on the main camera's scale, like sceneNs
 };
 
 struct HalRequest {
@@ -329,6 +331,9 @@ struct OutputThreadInterface {
 
     virtual aidl::android::hardware::camera::common::Status processCaptureResult(
             std::shared_ptr<HalRequest>&) = 0;
+
+    // The camera's frame is read: hands its buffer back to the sensor ahead of the result.
+    virtual void returnFrame(const std::shared_ptr<HalRequest>&) {}
 
     virtual ssize_t getJpegBufferSize(int32_t width, int32_t height) const = 0;
 };

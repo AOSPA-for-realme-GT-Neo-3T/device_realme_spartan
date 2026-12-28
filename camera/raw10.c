@@ -431,7 +431,7 @@ bool raw10_full_chroma(const struct raw10_isp *isp, size_t width, size_t height,
         return false;
     /* Per-pixel demosaic leaves finer colour noise than the 2x2 preview
      * path; two passes make a 5-tap binomial. */
-    return chroma_filters(isp, width / 2, height / 2, 2, 3, c);
+    return chroma_filters(isp, width / 2, height / 2, isp->video ? 1 : 2, isp->video ? 2 : 3, c);
 }
 
 bool raw10_preview_chroma(const struct raw10_isp *isp, size_t width, size_t height,
@@ -444,20 +444,22 @@ bool raw10_preview_chroma(const struct raw10_isp *isp, size_t width, size_t heig
 
 /* Reads only src, so row bands can run in parallel. Stages 0 and 2 are the
  * edge-preserving luma denoise (thresh in full-range codes) with neighbours 1
- * and 2 samples away, stage 1 the coring sharpen. */
+ * and 2 samples away, stage 1 the coring sharpen, stage 3 the stages 0 and 1
+ * from the same samples. */
 static bool luma_rows(int thresh, int gain, size_t width, size_t height, int stage,
                       struct camera_plane src, struct camera_plane dst, size_t row0, size_t row1)
 {
     if (!src.data || !dst.data || src.data == dst.data || width < 5 || height < 5 ||
-        row0 >= row1 || row1 > height || stage < 0 || stage > 2 ||
+        row0 >= row1 || row1 > height || stage < 0 || stage > 3 ||
         !fits(src.size, src.stride, width, height) || !fits(dst.size, dst.stride, width, height))
         return false;
     static const int recip[7] = { 0, 65536, 32768, 21845, 16384, 13107, 10923 };
     const size_t step = stage == 2 ? 2 : 1;
+    const bool off = stage == 1 ? gain <= 0 : thresh <= 0 && (stage != 3 || gain <= 0);
     for (size_t r = row0; r < row1; ++r) {
         const uint8_t *cur = src.data + r * src.stride;
         uint8_t *out = dst.data + r * dst.stride;
-        if (r < step || r + step >= height || (stage != 1 ? thresh <= 0 : gain <= 0)) {
+        if (r < step || r + step >= height || off) {
             memcpy(out, cur, width);
             continue;
         }
@@ -467,7 +469,7 @@ static bool luma_rows(int thresh, int gain, size_t width, size_t height, int sta
             out[width - 1 - c] = cur[width - 1 - c];
         }
         if (stage != 1) {
-            const unsigned span = 2u * (unsigned)thresh;
+            const unsigned span = 2u * (unsigned)thresh; /* thresh >= 0 */
             for (size_t c = step; c + step < width; ++c) {
                 const int center = cur[c];
                 const int nb[4] = { cur[c - step], cur[c + step], prev[c], next[c] };
@@ -477,7 +479,12 @@ static bool luma_rows(int thresh, int gain, size_t width, size_t height, int sta
                     sum += in ? nb[k] : 0;
                     wt += in;
                 }
-                out[c] = (uint8_t)((sum * recip[wt] + 32768) >> 16);
+                int v = (sum * recip[wt] + 32768) >> 16;
+                if (stage == 3 && gain > 0) {
+                    const int diff = center - ((nb[0] + nb[1] + nb[2] + nb[3] + 2) >> 2);
+                    if (diff > 10 || diff < -10) v = clamp8(v + ((diff * gain) >> 8));
+                }
+                out[c] = (uint8_t)v;
             }
         } else {
             for (size_t c = 1; c + 1 < width; ++c) {
@@ -503,7 +510,7 @@ bool raw10_full_luma_rows(const struct raw10_isp *isp, size_t width, size_t heig
         thresh = isp->denoise_y_thresh * 3 / 2;
         thresh = (thresh * 255 + 109) / 219;
     }
-    if (isp && stage == 1) gain = isp->sharpen_q8;
+    if (isp && (stage == 1 || stage == 3)) gain = isp->sharpen_q8;
     return luma_rows(thresh, gain, width, height, stage, src, dst, row0, row1);
 }
 
@@ -514,7 +521,7 @@ bool raw10_preview_luma_rows(const struct raw10_isp *isp, size_t width, size_t h
     int thresh = 0, gain = 0;
     if (isp && stage != 1 && isp->denoise_y_thresh > 0)
         thresh = (isp->denoise_y_thresh * 255 + 109) / 219; /* tuned on limited range */
-    if (isp && stage == 1) gain = isp->sharpen_q8;
+    if (isp && (stage == 1 || stage == 3)) gain = isp->sharpen_q8;
     return luma_rows(thresh, gain, width, height, stage, src, dst, row0, row1);
 }
 

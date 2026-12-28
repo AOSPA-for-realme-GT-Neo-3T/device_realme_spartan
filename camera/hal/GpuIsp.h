@@ -10,19 +10,46 @@
 
 namespace camss {
 
-// A cropped and scaled copy of the preview frame, made in the same GPU run.
+// A cropped and scaled copy of the ISP's frame, made in the same GPU run.
 struct GpuOutput {
-    int cropX = 0, cropY = 0, cropW = 0, cropH = 0;  // in the preview frame; all even
-    int width = 0, height = 0;  // even; the crop may be up to twice as large
+    int cropX = 0, cropY = 0, cropW = 0, cropH = 0;  // in the ISP's frame; all even
+    // The exact crop inside that one, in 1/65536 pixel (w16 0: it is the exact one). Steps of
+    // whole even pixels make the picture shake and jump while zooming.
+    int32_t x16 = 0, y16 = 0, w16 = 0, h16 = 0;
+    int width = 0, height = 0;  // even; the crop may be up to 3 times as large, 2 for NV12
     bool limited = false;       // limited range instead of the ISP's full range
-    // Planar 4:2:0 result; null if the GPU did not make it. Valid until the
-    // next convert() with outputs.
+    bool nv12 = false;          // cb points to CbCr pairs, cr to cb + 1
+    // Taken from this output instead of the frame (the crop is then in that
+    // one): a small picture beside a large one, which may be more than twice
+    // as small as the frame. Both planar or both NV12, and not from limited to
+    // full range.
+    int from = -1;
+    // 4:2:0 result; null if the GPU did not make it. Valid until the next
+    // convert() with outputs in the same slot.
     const uint8_t *y = nullptr, *cb = nullptr, *cr = nullptr;
     size_t yStride = 0, cStride = 0;
 };
 
-// One preview frame for GpuIsp::convert(): a packed RAW10 mode in, half-size
-// planar YUV 4:2:0 out (the layout of Preview::convert()).
+// How gpu_scale.comp samples a plane along one axis: the crop's first and last
+// sample, and the first output sample's position and the step, Q16.
+struct ScaleAxis {
+    int32_t lo, hi, start, step;
+};
+// crop, size: the even crop; at16, size16: the exact one or 0, 0; out: output
+// samples in luma; half: 2 for chroma, else 1.
+inline ScaleAxis scaleAxis(int crop, int size, int32_t at16, int32_t size16, int out, int half) {
+    ScaleAxis a;
+    a.lo = crop / half;
+    a.hi = a.lo + size / half - 1;
+    const int32_t from = (size16 ? at16 : crop << 16) / half;
+    a.step = (size16 ? size16 / half : size / half << 16) / (out / half);
+    a.start = from + a.step / 2 - 32768;
+    return a;
+}
+
+// One frame: a packed RAW10 mode in, planar YUV 4:2:0 out, for
+// GpuIsp::convert() half-size (the layout of Preview::convert()), for
+// convertFull() of the mode's size.
 struct GpuFrame {
     const uint8_t* raw = nullptr;
     size_t len = 0;
@@ -35,10 +62,11 @@ struct GpuFrame {
     uint8_t* cb = nullptr;
     uint8_t* cr = nullptr;
     size_t cStride = 0;
-    // Further sizes of this frame (preview only), and whether y, cb and cr are
-    // needed besides them.
+    // Further sizes of this frame, and whether y, cb and cr are needed besides
+    // them. If not, only the part of the frame that the outputs show is made.
     GpuOutput* outputs = nullptr;
     unsigned outputCount = 0;
+    unsigned slot = 0;  // where the outputs go, 0 or 1: one can be read while the other is made
     bool copyOut = true;
 };
 
@@ -57,6 +85,8 @@ class GpuIsp {
     bool convertFull(const GpuFrame& f);
     // Forgets imported dma-bufs (call when the V4L2 buffers are freed).
     void releaseImports();
+    // The same for one of them; other streams' buffers stay imported.
+    void releaseImport(int dmabuf);
     // Turns the GPU path off for the rest of the process.
     void disable();
     // Per-pass GPU times in Timing::passMs (timestamp queries; self-test).

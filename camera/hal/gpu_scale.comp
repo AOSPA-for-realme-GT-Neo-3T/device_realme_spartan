@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// Crops and scales one 8-bit plane of the ISP's output (bilinear, up to 2:1
+// Crops and scales one 8-bit plane of the ISP's output (bilinear, up to 3:1
 // down), and optionally maps it from full to limited range.
 // Compile (glslangValidator is in prebuilts/mesa-build-dep/bin of the tree):
 //   glslangValidator -V --target-env vulkan1.1 --vn kGpuScaleSpv -o gpu_scale_spv.h gpu_scale.comp
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 64, local_size_y = 4) in;
+layout(local_size_x = 16, local_size_y = 16) in;  // see gpu_isp.comp
+
+// 0: one plane; 1: the Cb and Cr planes into one with CbCr pairs (NV12);
+// 2: a plane of such pairs; 3: one plane, more than 2:1 down; 4: one
+// plane, not scaled and 16 bytes at a time in place. The others take up to 2:1.
+layout(constant_id = 0) const int kVariant = 0;
+const int kMode = kVariant >= 3 ? 0 : kVariant;
 
 // 16 bytes at a time, see gpu_isp.comp.
 layout(set = 0, binding = 0) uniform usamplerBuffer srcTex;
@@ -15,46 +22,89 @@ layout(push_constant) uniform Params {
     int srcOff, srcPitch;            // bytes, multiples of 16
     int loX, hiX, loY, hiY;          // the crop's first and last sample
     int x0, y0, dx, dy;              // position of the first output sample and step, Q16
-    int dstOff, dstPitch, dstW, dstH;
+    int dstOff, dstPitch, dstW, dstH;  // dstW: samples or pairs
     int range;                       // 0: as it is, 1: luma to 16..235, 2: chroma to 16..240
+    int srcOff2;                     // the Cr plane
 } p;
 
-// The 48 bytes of row y from byte 16 * first on.
-void loadRow(int y, int first, out uint w[12]) {
-    const int row = (p.srcOff + y * p.srcPitch) >> 4, last = p.hiX >> 4;
-    for (int i = 0; i < 3; ++i) {
-        const uvec4 v = texelFetch(srcTex, row + min(first + i, last));
-        for (int k = 0; k < 4; ++k) w[4 * i + k] = v[k];
+// The two source rows blended (Q8) from byte 16 * first on, in 16-bit lanes:
+// [2 k] the bytes 0 and 2 of word k, [2 k + 1] its bytes 1 and 3.
+uint rows[32];
+
+void loadRows(int off, int y, uint w, int first, int last) {
+    const int top = (off + y * p.srcPitch) >> 4, bot = (off + min(y + 1, p.hiY) * p.srcPitch) >> 4;
+    for (int i = 0; i < (kVariant == 1 ? 2 : kVariant == 3 ? 4 : 3); ++i) {
+        const int x = min(first + i, last);
+        const uvec4 t = texelFetch(srcTex, top + x), b = texelFetch(srcTex, bot + x);
+        const uvec4 te = t & 0x00ff00ffu, to = (t >> 8) & 0x00ff00ffu;
+        const uvec4 e = (te << 8) + ((b & 0x00ff00ffu) - te) * w;
+        const uvec4 o = (to << 8) + (((b >> 8) & 0x00ff00ffu) - to) * w;
+        for (int k = 0; k < 4; ++k) {
+            rows[8 * i + 2 * k] = e[k];
+            rows[8 * i + 2 * k + 1] = o[k];
+        }
     }
 }
-int byteOf(uint w[12], int i) { return int((w[i >> 2] >> uint((i & 3) * 8)) & 0xffu); }
+uint rowAt(int i) { return (rows[((i >> 1) & ~1) | (i & 1)] >> uint((i & 2) << 3)) & 0xffffu; }
 
-// One invocation: 16 samples of an output row. With a step of at most 2 they
-// come from at most 48 bytes.
+// The blends of the bytes a and a + step. All sums stay below 2^24, so floats
+// hold them exactly.
+uvec4 samplesAt(ivec4 a, vec4 wx, int step) {
+    const vec4 l = vec4(rowAt(a.x), rowAt(a.y), rowAt(a.z), rowAt(a.w));
+    const vec4 r = vec4(rowAt(a.x + step), rowAt(a.y + step), rowAt(a.z + step), rowAt(a.w + step));
+    const vec4 v = floor((l + (r - l) * wx) * 0.00390625 + 0.5);
+    // The integers of 16 + (v * 219 + 127) / 255 and 128 +- (|v - 128| * 224 + 127) / 255.
+    const float scale = p.range == 0 ? 1.0 : p.range == 1 ? 56284.0 / 65536.0 : 57569.0 / 65536.0;
+    const float base = p.range == 0 ? 0.0 : p.range == 1 ? 1081325.0 / 65536.0 : 1052543.0 / 65536.0;
+    return uvec4(v * scale + base);
+}
+
+// One invocation: 16 bytes of an output row. With a step of at most 2 they
+// come from at most 48 bytes, with one of 3 from 64.
 void main() {
-    const int wx = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
-    if (16 * wx >= p.dstW || r >= p.dstH) return;
-    const int fy = clamp(p.y0 + r * p.dy, p.loY << 16, p.hiY << 16);
-    const int iy = fy >> 16, wy = (fy >> 8) & 255;
-    const int first = clamp(p.x0 + 16 * wx * p.dx, p.loX << 16, p.hiX << 16) >> 20;
-    uint top[12], bot[12];
-    loadRow(iy, first, top);
-    loadRow(min(iy + 1, p.hiY), first, bot);
-    uvec4 words = uvec4(0u);
-    for (int k = 0; k < 16; ++k) {
-        const int fx = clamp(p.x0 + (16 * wx + k) * p.dx, p.loX << 16, p.hiX << 16);
-        const int a = (fx >> 16) - 16 * first, b = min((fx >> 16) + 1, p.hiX) - 16 * first;
-        const int ax = (fx >> 8) & 255;
-        const int t = byteOf(top, a) * (256 - ax) + byteOf(top, b) * ax;
-        const int u = byteOf(bot, a) * (256 - ax) + byteOf(bot, b) * ax;
-        int v = (t * (256 - wy) + u * wy + 32768) >> 16;
-        if (p.range == 1) {
-            v = 16 + (v * 219 + 127) / 255;
-        } else if (p.range == 2) {
-            const int c = v - 128, m = (abs(c) * 224 + 127) / 255;
-            v = 128 + (c < 0 ? -m : m);
+    const int gx = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
+    const int n = kMode == 0 ? 16 : 8, size = kMode == 2 ? 2 : 1;
+    if (n * gx >= p.dstW || r >= p.dstH) return;
+    if (kVariant == 4) {
+        uvec4 v = texelFetch(srcTex, ((p.srcOff + (p.loY + r) * p.srcPitch + p.loX) >> 4) + gx);
+        if (p.range != 0) {  // the integers of samplesAt()
+            const uint scale = p.range == 1 ? 56284u : 57569u, base = p.range == 1 ? 1081325u : 1052543u;
+            uvec4 made = uvec4(0u);
+            [[unroll]] for (int k = 0; k < 32; k += 8)
+                made |= ((((v >> k) & 255u) * scale + base) >> 16) << k;
+            v = made;
         }
-        words[k >> 2] |= uint(v) << uint(8 * (k & 3));
+        dst[(p.dstOff + r * p.dstPitch + 16 * gx) >> 4] = v;
+        return;
     }
-    dst[(p.dstOff + r * p.dstPitch + 16 * wx) >> 4] = words;
+    const int fy = clamp(p.y0 + r * p.dy, p.loY << 16, p.hiY << 16);
+    const uint wy = uint(fy >> 8) & 255u;
+    const int from = p.x0 + n * gx * p.dx, lo = p.loX << 16, hi = p.hiX << 16;
+    const int first = ((clamp(from, lo, hi) >> 16) * size) >> 4, last = (p.hiX * size + size - 1) >> 4;
+    // Where the samples come from; at the crop's last one the weight of the next is 0.
+    ivec4 a[4];
+    vec4 wx[4];
+    for (int i = 0; i < n / 4; ++i) {
+        const ivec4 fx = clamp(from + (4 * i + ivec4(0, 1, 2, 3)) * p.dx, lo, hi);
+        a[i] = (fx >> 16) * size - 16 * first;
+        wx[i] = vec4((fx >> 8) & 255) * 0.00390625;
+    }
+    uvec4 words = uvec4(0u);
+    loadRows(p.srcOff, fy >> 16, wy, first, last);
+    for (int i = 0; i < n / 4; ++i) {
+        const uvec4 v = samplesAt(a[i], wx[i], size);
+        if (kMode == 0) {
+            words[i] = v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
+        } else {
+            words[2 * i] = v.x | (v.y << 16);
+            words[2 * i + 1] = v.z | (v.w << 16);
+        }
+    }
+    if (kMode == 1) loadRows(p.srcOff2, fy >> 16, wy, first, last);
+    for (int i = 0; i < n / 4 && kMode != 0; ++i) {
+        const uvec4 v = samplesAt(a[i] + size - 1, wx[i], size);
+        words[2 * i] |= (v.x << 8) | (v.y << 24);
+        words[2 * i + 1] |= (v.z << 8) | (v.w << 24);
+    }
+    dst[(p.dstOff + r * p.dstPitch + 16 * gx) >> 4] = words;
 }

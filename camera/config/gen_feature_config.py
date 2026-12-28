@@ -83,7 +83,7 @@ class StrPool:
         return self.index[s]
 
 
-def build_feature_table(config: dict, version: str = "2026122702") -> bytes:
+def build_feature_table(config: dict, version: str = "2026122801") -> bytes:
     pool = StrPool()
     mode_entries = bytearray()
     for mode_name, cam_types in config.items():
@@ -225,6 +225,13 @@ def f_ratio():
 def f_video_size(rng="video_size_1080p,video_size_720p"):
     return ("com.oplus.camera.feature.video_size", "pref_video_size_key", rng, "video_size_1080p", "", "String")
 
+VIDEO_REAR = "video_size_4kuhd,video_size_1080p,video_size_720p"
+
+def f_fps(sdk="video_30fps,video_60fps", menu="30,60"):
+    # The first entry is what the camera library checks, the second is the menu.
+    return [("com.oplus.configure.video.fps", "com.oplus.configure.video.fps", sdk, "video_30fps", "", "String"),
+            ("com.oplus.configure.video.fps", "pref_video_fps_key", menu, "30", "", "String")]
+
 def f_flash(rng="off,auto,on,torch"):
     return ("com.oplus.preview.flash.mode", "pref_camera_flashmode_key", rng, "off", "", "String")
 
@@ -257,10 +264,10 @@ CONFIG = {
         "front_main": [z("[1.0~2.0]"), f_focus(), f_ratio(), f_assist()],
     },
     "video_mode": {
-        "rear_sat":   [z("[0.6~8.0]"), f_focus(), f_video_size(), f_flash("off,torch"), f_assist()],
-        "rear_main":  [z("[1.0~8.0]"), f_focus(), f_video_size(), f_flash("off,torch"), f_assist()],
-        "rear_wide":  [z("[1.0~4.0]"), f_focus(), f_video_size(), f_flash("off,torch"), f_assist()],
-        "front_main": [z("[1.0~2.0]"), f_focus(), f_video_size(), f_assist()],
+        "rear_sat":   [z("[0.6~8.0]"), f_focus(), f_video_size(VIDEO_REAR), *f_fps(), f_flash("off,torch"), f_assist()],
+        "rear_main":  [z("[1.0~8.0]"), f_focus(), f_video_size(VIDEO_REAR), *f_fps(), f_flash("off,torch"), f_assist()],
+        "rear_wide":  [z("[1.0~4.0]"), f_focus(), f_video_size(), *f_fps("video_30fps", "30"), f_flash("off,torch"), f_assist()],
+        "front_main": [z("[1.0~2.0]"), f_focus(), f_video_size(), *f_fps("video_30fps", "30"), f_assist()],
     },
     "professional_mode": {
         "rear_sat":   [z("[0.6~8.0]"), f_focus(), f_ratio(), f_flash("off,auto,on,torch"), f_raw(), f_capture_params(), f_assist()],

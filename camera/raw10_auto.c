@@ -373,3 +373,21 @@ void raw10_make_shading(const struct raw10_cal *cal, float mired, float strength
         }
     }
 }
+
+void raw10_crop_shading(struct raw10_shading *s, unsigned top, unsigned rows, unsigned all)
+{
+    const struct raw10_shading full = *s;
+    if (!all) return;
+    for (unsigned y = 0; y < RAW10_LSC_H; ++y) {
+        const float at = clampf(((float)top * (RAW10_LSC_H - 1) + (float)(y * rows)) / (float)all,
+                                0.0f, RAW10_LSC_H - 1.001f);
+        const unsigned n = (unsigned)at;
+        const float f = at - (float)n;
+        for (int c = 0; c < 3; ++c)
+            for (unsigned x = 0; x < RAW10_LSC_W; ++x) {
+                const uint16_t *g = full.gain[c] + n * RAW10_LSC_W + x;
+                s->gain[c][y * RAW10_LSC_W + x] = (uint16_t)lroundf(
+                        (float)g[0] * (1.0f - f) + (float)g[RAW10_LSC_W] * f);
+            }
+    }
+}

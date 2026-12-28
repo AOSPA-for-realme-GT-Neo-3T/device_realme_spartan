@@ -2,6 +2,7 @@
 #pragma once
 #include <linux/media.h>
 #include <linux/videodev2.h>
+#include <android-base/unique_fd.h>
 #include <algorithm>
 #include <array>
 #include <string>
@@ -18,6 +19,12 @@ struct Mode {
     raw10_bayer pattern;
     int black;
 };
+// Internal sensor ids: 0 HI846, 1 IMX471, 2 OV64B, 3 OV02B10. kFastMain is the
+// OV64B once more, with 60 frames a second of its 16:9 middle.
+constexpr int kMain = 2, kFastMain = 4, kSensorModes = 5;
+constexpr bool isMain(int id) { return id == kMain || id == kFastMain; }
+constexpr bool isSensorMode(int id) { return id >= 0 && id < kSensorModes; }
+constexpr double sensorFps(int id) { return id == kFastMain ? 60.0 : 30.0; }
 const Mode& mode(int id);
 // Nominal optics per internal sensor id, for the view angle apps derive from
 // ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS and ANDROID_SENSOR_INFO_PHYSICAL_SIZE
@@ -29,7 +36,8 @@ struct Optics {
 inline Optics optics(int id) {
     switch (id) {
     case 1: return {3.33f, 2.45f, 4.656f, 3.496f, 4.0f};  // IMX471 front, 4656x3496 at 1.0 um
-    case 2: return {4.71f, 1.79f, 6.474f, 4.855f, 8.0f};  // OV64B main, 9248x6936 at 0.7 um
+    case kFastMain:
+    case kMain: return {4.71f, 1.79f, 6.474f, 4.855f, 8.0f};  // OV64B main, 9248x6936 at 0.7 um
     case 3: return {1.81f, 2.40f, 2.800f, 2.100f, 4.0f};  // OV02B10 macro, 1600x1200 at 1.75 um
     default: return {1.35f, 2.25f, 3.656f, 2.742f, 4.0f};  // HI846 ultra wide (119 deg diagonal), 3264x2448 at 1.12 um
     }
@@ -57,10 +65,14 @@ inline std::array<StillSize, 4> stillSizes(const Mode& m) {
     return {StillSize{static_cast<int32_t>(w), static_cast<int32_t>(h)}, StillSize{side, side},
             wide(16, 9), wide(20, 9)};
 }
+// The SM8250 has two full IFEs, each with its own CSID, clocks and power
+// domain, and every sensor has its own CSIPHY: two sensors can stream at the
+// same time, each through its own pipe (csidN -> vfeN).
+constexpr int kPipes = 2;
 struct Graph {
     std::string media, video;
     std::array<media_entity_desc,5> entities{};
-    bool discover(int id);
+    bool discover(int id, int pipe = 0);
 };
 // One request's AF controls (ANDROID_CONTROL_AF_* values). The region is in
 // active-array coordinates, which are the RAW frame's (the sensor mode).
@@ -103,17 +115,19 @@ struct WhiteControl {
 // ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE of the camera with a lens.
 constexpr float kMinFocusDiopters = 10.0f;
 // Only the main camera (OV64B, internal id 2) has a lens actuator (AK7375C).
-constexpr bool hasFocusLens(int id) { return id == 2; }
+constexpr bool hasFocusLens(int id) { return isMain(id); }
 class Route {
   public:
     Route() = default;
     Route(const Route&) = delete;
     Route& operator=(const Route&) = delete;
     ~Route() { reset(); }
-    bool start(int id, int video);
+    bool start(int id, int video, int pipe = 0);
     void reset();
+    // Trades places with another route, running or not.
+    void swap(Route& other);
     bool meteringSettled() const {
-        return (sensorId < 0 || sensorId > 3) ||
+        return !isSensorMode(sensorId) ||
                exposure.state() == OmniExposure::State::Stable;
     }
     // Request thread, in request order: applies the request's AF controls,
@@ -132,43 +146,50 @@ class Route {
     // The exposure at 1x gain of the frame process() has just seen.
     double frameExposureNs() const { return exposure.frameNs(); }
     void seedExposure(double sceneNs, int evComp);
+    // The exposure in use as time at 1x gain. follow() sets the one that is
+    // nearest to totalNs and takes sceneNs for the scene's need: a sensor that
+    // runs along unseen keeps the brightness of the one on the screen this way.
+    // Small differences are left alone. True if something was written.
+    double totalExposureNs() const;
+    bool follow(double totalNs, double sceneNs, int evComp);
     int64_t exposureNs() const {
         return std::min<int64_t>(45000000, appliedExposureNs());
     }
     // The pixel layout of the frames of the sensor in use.
     raw10_bayer pattern() const {
-        return mode((sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId).pattern;
+        return mode(isSensorMode(sensorId) ? sensorId : activeSensorId).pattern;
     }
     int64_t appliedExposureNs() const {
-        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int id = isSensorMode(sensorId) ? sensorId : activeSensorId;
         const int lines = exposure.exposureLines() > 0
                                   ? exposure.exposureLines()
                                   : OmniExposure::timingForSensor(id).startLines;
         return OmniExposure::linesToExposureNs(id, lines);
     }
     int32_t appliedSensitivity() const {
-        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int id = isSensorMode(sensorId) ? sensorId : activeSensorId;
         const int gain = exposure.exposureLines() > 0
                                  ? exposure.analogGainCode()
                                  : OmniExposure::timingForSensor(id).startGain;
         return OmniExposure::gainCodeToIso(id, gain);
     }
     int64_t appliedFrameDurationNs() const {
-        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int id = isSensorMode(sensorId) ? sensorId : activeSensorId;
         const int lines = exposure.exposureLines() > 0
                                   ? exposure.exposureLines()
                                   : OmniExposure::timingForSensor(id).startLines;
         return OmniExposure::frameDurationNs(id, lines);
     }
     int64_t rollingShutterSkewNs() const {
-        const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+        const int id = isSensorMode(sensorId) ? sensorId : activeSensorId;
         return static_cast<int64_t>(mode(id).height) * OmniExposure::timingForSensor(id).lineNs;
     }
   private:
     void meter(const uint8_t* data, size_t len);
     int64_t settleNs(const Mode& m) const;
     int openLensSubdev();
-    int fd = -1;
+    bool write(unsigned id, int& value);
+    int fd = -1, pipe = 0;
     int sensor = -1, sensorId = -1, activeSensorId = 0;
     int lens = -1;
     OmniExposure exposure;
@@ -198,6 +219,14 @@ struct Buffer : v4l2_buffer {
     Buffer& operator=(const Buffer&)=delete;
 };
 int dequeue(int fd, v4l2_buffer *buf);
+// Sets a video node's format and buffers for a routed sensor and starts it;
+// the buffers' dma-bufs (-1: none) go to dmabufs. After a failure, as after
+// stopQueue(), the node has no buffers. Both return 0 or -errno.
+int startQueue(int fd, const Mode& m, unsigned buffers, std::vector<android::base::unique_fd>* dmabufs);
+int stopQueue(int fd, std::vector<android::base::unique_fd>* dmabufs);
+// Mean green level above black in the centred part (0 .. 1 of each side) of a
+// RAW frame; -1 if it is too dark or clipped to compare sensors with.
+double centreLevel(int id, const uint8_t* raw, size_t len, double part);
 class Preview {
   public:
     // The half-size preview of one RAW frame: on the GPU when it can (dmabuf:
@@ -209,20 +238,36 @@ class Preview {
     int convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned width, unsigned height,
                 void *y, size_t yStride, void *cb, void *cr, size_t cStride, int dmabuf = -1,
                 int edgeMode = 1, int nrMode = 1, const WhiteControl& white = {},
-                GpuOutput* outputs = nullptr, unsigned outputCount = 0, bool copyOut = true);
+                GpuOutput* outputs = nullptr, unsigned outputCount = 0, bool copyOut = true,
+                unsigned slot = 0);
     // false: the CPU path only (the self-test's reference).
     void useGpu(bool on) { gpu = on; }
-    // Measure afresh (another sensor); the light source is kept if locked.
-    void resetCurve() {
-        frame = measured = 0;
-        madeNs = -1.0;
+    // Another sensor's frames of the same scene follow: light and white level go
+    // on from where they are, so that the picture doesn't jump with the lens.
+    // brighter: how much more light the new frames got than the last ones, 1 if
+    // the exposure could make up for the other lens.
+    void changeSensor(double brighter) {
+        if (!frame) return;
+        newSensor = true;
+        whiteLevel = std::clamp(whiteLevel * static_cast<float>(brighter), 64.0f, 959.0f);
+        madeNs = -1.0;  // on the other sensor's scale
     }
     // Full-resolution I420 (width x height of the sensor mode) for still
     // captures, with the white balance and tables kept up to date by convert().
+    // video: a frame of a recording larger than the preview, instead of
+    // convert(): it keeps the white balance and tables up to date itself, and
+    // has fewer filter passes. dmabuf, outputs, copyOut: as in convert(); the
+    // outputs' crops are in the full-size frame. Without copyOut y, cb and cr
+    // may be null, and it fails if the GPU does.
     int convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsigned width,
                     unsigned height, void *y, size_t yStride, void *cb, void *cr,
                     size_t cStride, int edgeMode = 1, int nrMode = 1,
-                    const WhiteControl& white = {});
+                    const WhiteControl& white = {}, int dmabuf = -1, bool video = false,
+                    GpuOutput* outputs = nullptr, unsigned outputCount = 0, bool copyOut = true,
+                    unsigned slot = 0);
+    // The light's colour temperature as estimated, to 10 K.
+    int kelvin() const { return static_cast<int>(1e5f / light.mired + 0.5f) * 10; }
+
   private:
     // The look, smoothed over frames, and the tables made from it.
     raw10_white light{200.0f, 0.0f};  // 5000 K until measured
@@ -237,11 +282,20 @@ class Preview {
     unsigned measured = 0;
     double madeNs = -1.0;
     int evComp = 0;
-    bool manual = false, moving = false;
-    bool measureDue(const WhiteControl& wc) const;
+    bool manual = false, moving = false, newSensor = false;
+    bool measureDue(int id, const WhiteControl& wc) const;
     // 0 good light .. 1 dim: which of the calibrated matrices to use.
     float dimness() const { return std::clamp((noise - 2.0f) / 3.0f, 0.0f, 1.0f); }
+    bool measureNow(const WhiteControl& wc) const;
     bool measure(const Mode& m, int id, const uint8_t* raw, size_t len, const WhiteControl& wc);
+    bool statistics(const Mode& m, int id, const uint8_t* raw, size_t len, const WhiteControl& wc,
+                    raw10_stats* s) const;
+    void look(const Mode& m, int id, const raw10_stats& s, const WhiteControl& wc, unsigned at);
+    void makeShading(const Mode& m, int id, float strength);
+    int convertFrame(const Mode& m, int id, const uint8_t* raw, size_t len, void* y, size_t yStride,
+                     void* cb, void* cr, size_t cStride, int dmabuf, int edgeMode, int nrMode,
+                     const WhiteControl& white, GpuOutput* outputs, unsigned outputCount,
+                     bool copyOut, unsigned slot);
     void setLight(int id, const WhiteControl& wc);
     raw10_isp tuning(const Mode& m, int id, int edgeMode, int nrMode) const;
     std::vector<uint8_t> uv;

@@ -301,12 +301,27 @@
       }
     ]
   },
-  "feature_operation_mode": {},
+  "feature_operation_mode": {
+    "video_mode": {
+      "com.oplus.configure.video.fps": {
+        "video_30fps": "0",
+        "video_60fps": "0"
+      }
+    }
+  },
   "parameter_feature_mapping": {},
   "capture_stream_number": {},
   "mode_cameraType_sensor_number": {},
-  "support_default_preview_sizes": ["1440X1080","1080X1080","2400X1080","1920X1080","1280X720","640X480"],
+  "support_default_preview_sizes": [
+    "1440X1080",
+    "1080X1080",
+    "2400X1080",
+    "1920X1080",
+    "1280X720",
+    "640X480"
+  ],
   "support_default_video_sizes": [
+    "3840X2160",
     "1920X1080",
     "1280X720",
     "640X480"
@@ -316,8 +331,8 @@
     "com.oplus.ultrawide.support": "1",
     "com.oplus.video.ultrawide.support": "1",
     "com.oplus.feature.video.sat.support": "1",
-    "com.oplus.feature.video.sat.mask": "0",
-    "com.oplus.feature.video.4k.support": "0",
+    "com.oplus.feature.video.sat.mask": "2",
+    "com.oplus.feature.video.4k.support": "1",
     "com.oplus.feature.none.sat.rear.mode": "common,night,portrait,professional,commonVideo,macro",
     "com.oplus.sat.use.hal": "1",
     "com.oplus.feature.portrait.sat.camera.id.support": "0",
@@ -364,7 +379,11 @@
     "com.oplus.available.none.sat.portrait.all.zoomvalues": "1.0,2.0",
     "com.oplus.sat.wide.support.imagesizes": "4624X3468X4624X2608X4624X2080X3468X3468",
     "com.oplus.sat.ultra.support.imagesizes": "3264X2448X3264X1840X3264X1472X2448X2448",
-    "com.oplus.sat.tele.support.imagesizes": "4624X3468X4624X2608X4624X2080X3468X3468"
+    "com.oplus.sat.tele.support.imagesizes": "4624X3468X4624X2608X4624X2080X3468X3468",
+    "com.oplus.feature.video.720p.60fps.support": "1",
+    "com.oplus.feature.video.1080p.60fps.support": "1",
+    "com.oplus.feature.video.4k.60fps.support": "1",
+    "com.oplus.portrait.front.max.size.support": "1"
   },
   "dng_description": {
     "rear_main": "RMX3371 OV64B",

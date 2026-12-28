@@ -243,7 +243,10 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int) {
     auto add = [&](int w, int h) {
         // A little more than the frame has is fine, as for the 2400 of the screen.
         if (w * 20 > static_cast<int>(m.width/2) * 21 || h > static_cast<int>(m.height/2)) return;
+        // 60 frames a second only of the main sensor's 16:9 middle.
+        const bool fast = mCfg.cameraIdOffset == camss::kMain && w * 9 == h * 16 && w <= 1920;
         mSupportedFormats.push_back({w, h, m.fourcc, {{1, 30}}});
+        if (fast) mSupportedFormats.back().frameRates.push_back({1, 60});
     };
     add(320,240);
     add(640,360);
@@ -258,11 +261,17 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int) {
         add(1440,1440);
         add(1600,720);
         add(2400,1080);
+    } else {  // and those of the macro camera
+        add(600,600);
+        add(800,360);
     }
     add(1440,1080);
     add(1600,1200);
     add(1920,1080);
-    add(m.width/2,m.height/2);
+    // From the full-size frame, see OutputThread::threadLoop().
+    if (mCfg.cameraIdOffset == camss::kMain)
+        mSupportedFormats.push_back({3840, 2160, m.fourcc, {{1, 30}, {1, 60}}});
+    add(m.width/2,m.height/2);  // last, see sensorFormat()
 }
 
 status_t ExternalCameraDevice::initCameraCharacteristics() {
@@ -704,6 +713,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
                                            ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE,
                                            ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
                                            ANDROID_STATISTICS_SCENE_FLICKER};
+    availableResultKeys.push_back(static_cast<int32_t>(kTagManualWbKelvin));
     availableResultKeys.push_back(ANDROID_LENS_STATE);
     availableResultKeys.push_back(ANDROID_LENS_FOCUS_DISTANCE);
     if (camss::hasFocusLens(mCfg.cameraIdOffset))

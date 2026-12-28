@@ -29,10 +29,13 @@
 #include <android/hardware/graphics/mapper/4.0/IMapper.h>
 #include <fmq/AidlMessageQueue.h>
 #include <utils/Thread.h>
+#include <atomic>
 #include <deque>
 #include "Camss.h"
 #include "Flash.h"
+#include "LensPolicy.h"
 #include <list>
+#include <thread>
 
 namespace android {
 namespace hardware {
@@ -112,6 +115,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                                       std::vector<CaptureResult>* results) override;
 
     Status processCaptureResult(std::shared_ptr<HalRequest>& ptr) override;
+    void returnFrame(const std::shared_ptr<HalRequest>& req) override;
     ssize_t getJpegBufferSize(int32_t width, int32_t height) const override;
 
     // Called by CameraDevice to dump active device states
@@ -170,8 +174,6 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                      const common::V1_0::helper::CameraMetadata&,
                      std::shared_ptr<BufferRequestThread> bufReqThread);
         ~OutputThread();
-        // The owning session joins the output thread before resetting the route.
-        camss::Route* route = nullptr;
         // Sensor mode size; set before allocateIntermediateBuffers().
         Size fullSize{0, 0};
         // Smallest and largest preview frame of the sensors the camera switches
@@ -183,7 +185,11 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                                            uint32_t blobBufferSize);
         Status submitRequest(const std::shared_ptr<HalRequest>&);
         void flush();
-        void resetForSensorSwitch(int w, int h, int fullW, int fullH);
+        // The intermediate frames have the size of a sensor's. The thread changes them with the
+        // first request that another sensor's frame comes with; prepareSensor() allocates them
+        // ahead of that (tens of ms), from any thread.
+        void prepareSensor(int sensor);
+        void useSensor(int sensor);
         void dump(int fd);
         bool threadLoop() override;
 
@@ -205,10 +211,34 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         void waitForNextRequest(std::shared_ptr<HalRequest>* out);
         void signalRequestDone();
 
-        // Lets the GPU make this output along with the preview frame; false: it can't.
-        bool planGpuOutputLocked(const Size& outSize, bool limited);
+        // Requests whose pictures the GPU has made completely are copied out and delivered by a
+        // second thread, in order, while this one is at the next frame.
+        struct Finished {
+            std::shared_ptr<HalRequest> req;
+            std::vector<camss::GpuOutput> outputs;
+        };
+        void finishLoop();
+        void finish(Finished& f);
+        // Until at most this many requests are at the second thread.
+        void waitForFinisher(size_t left);
+        std::thread mFinisher;
+        std::mutex mFinishLock;
+        std::condition_variable mFinishCond;
+        std::list<Finished> mFinishList;  // the first one is being worked on
+        bool mFinishExit = false;
+        unsigned mSlot = 0;  // GpuFrame::slot of the next frame
+
+        // Waits until the buffer may be written; false: it can't be (then marked as lost).
+        static bool waitForBuffer(HalStreamBuffer& halBuf);
+        // A finished picture of the buffer's size into it; false: the format is unknown.
+        static bool copyToBuffer(HalStreamBuffer& halBuf, const YCbCrLayout& src);
+
+        // Lets the GPU make this output along with the preview frame, or with the full-size one;
+        // false: it can't.
+        bool planGpuOutputLocked(const Size& outSize, bool limited, bool full);
         // The output the GPU made for the frame at hand; false: there is none.
-        bool gpuOutputLocked(const Size& outSize, bool limited, YCbCrLayout* out) const;
+        static bool gpuOutput(const std::vector<camss::GpuOutput>& outputs, const Size& outSize,
+                              bool limited, YCbCrLayout* out);
         int cropAndScaleLocked(std::shared_ptr<AllocatedFrame>& in, const Size& outSize,
                                YCbCrLayout* out);
 
@@ -219,17 +249,25 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                              const common::V1_0::helper::CameraMetadata& settings);
 
         void clearIntermediateBuffers();
+        void useSensorLocked(int sensor, double lightNs = -1.0);
+
+        // Frames of one sensor's size.
+        struct SensorFrames {
+            std::shared_ptr<AllocatedFrame> preview, full;
+            YCbCrLayout layout{};
+            void allocate(int sensor, bool withFull);  // what is missing
+        };
 
         const std::weak_ptr<OutputThreadInterface> mParent;
         const CroppingType mCroppingType;
         const common::V1_0::helper::CameraMetadata mCameraCharacteristics;
 
         mutable std::mutex mRequestListLock;       // Protect access to mRequestList,
-                                                   // mProcessingRequest and mProcessingFrameNumber
+                                                   // mProcessingRequests and mProcessingFrameNumber
         std::condition_variable mRequestCond;      // signaled when a new request is submitted
         std::condition_variable mRequestDoneCond;  // signaled when a request is done processing
         std::list<std::shared_ptr<HalRequest>> mRequestList;
-        bool mProcessingRequest = false;
+        int mProcessingRequests = 0;
         uint32_t mProcessingFrameNumber = 0;
 
         // V4L2 frameIn
@@ -249,6 +287,12 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         size_t mRawSize = 0;
         uint32_t mRawFourcc = 0;
         std::shared_ptr<AllocatedFrame> mFullFrame;
+        // The sensor that mYu12Frame and mFullFrame are for, whether full-size JPEGs need the
+        // latter, and the frames of the sensors not in use.
+        int mFrameSensor = -1;
+        bool mNeedFull = false;
+        std::map<int, SensorFrames> mOtherFrames;
+        double mLightNs = -1.0;  // AeResult::lightNs of the last frame
         // Full-size JPEG scaled up from a zoomed crop of mFullFrame (allocated on first use).
         std::shared_ptr<AllocatedFrame> mZoomFrame;
         // Digital zoom of the request being output (1 = none).
@@ -285,10 +329,21 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     void abandonV4l2StreamLocked();
     // The preview-size RAW format of a sensor this camera can use.
     SupportedV4L2Format sensorFormat(int sensor) const;
+    // Changes the lens with a restart of the one video node: the picture stands still meanwhile.
     bool switchLogicalSensorLocked(int wantSensor);
     bool startSensorLocked(int sensor, double fps, double sceneNs, int evComp);
-
-
+    // The rear sensor for a request, with the other one as stand-by. False: no stream is left.
+    bool chooseLensLocked(float zoom, bool exact, bool locked);
+    // The stand-by stream (see mStandby). Start and stop run on mStandbyThread.
+    void startStandbyLocked(int sensor);
+    bool stopStandbyLocked(bool force = false);  // false: its last frames are still in use
+    void joinStandby();
+    void useStandbyLocked();
+    void tendStandbyLocked(double level);
+    // Exposure on the other rear sensor for the same brightness.
+    double otherExposure(double ns, int toSensor) const {
+        return ns <= 0.0 ? ns : toSensor == 0 ? ns * mUltrawidePerMain : ns / mUltrawidePerMain;
+    }
 
     std::unique_ptr<V4L2Frame> dequeueV4l2FrameLocked(
             /*out*/ nsecs_t* shutterTs);  // Called with mLock held
@@ -361,6 +416,32 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     int mWantFrames = 0;
     camss::Route mRoute;
     unique_fd mV4l2Fd;
+    // The CSID and VFE that mRoute goes through; the stand-by stream has the other pair.
+    int mPipe = 0;
+    // The logical rear camera's other sensor, streaming along unseen: with it a lens change only
+    // changes which frames are shown. In the states Starting and Stopping it belongs to
+    // mStandbyThread, else to the holder of mLock; it follows the exposure of the sensor in use.
+    using StandbyState = camss::LensPolicy::Standby;
+    struct Standby {
+        camss::Route route;
+        unique_fd fd;
+        int sensor = -1;
+        std::vector<unique_fd> dmabufs;
+        size_t buffers = 0;
+        size_t dequeued = 0;  // protected by mV4l2BufferLock, like mNumDequeuedV4l2Buffers
+        nsecs_t frameNs = 0;  // when it last delivered a frame
+        unsigned steady = 0;  // frames since its exposure changed
+    };
+    Standby mStandby;
+    std::atomic<StandbyState> mStandbyState{StandbyState::Off};
+    std::atomic<bool> mStandbyFailed{false};
+    std::thread mStandbyThread;
+    camss::LensPolicy mLensPolicy;
+    camss::ZoomGlide mZoomGlide;
+    nsecs_t mGlideFrameNs = 0, mGlideStepNs = 33000000;  // the last frame's time, and the time between two
+    unsigned mStandbyChecks = 0;
+    // The last shown frame's time: a stream that takes over must go on from there.
+    nsecs_t mLastShutterNs = 0;
     // Rear cameras: flash and AE state per request (request thread, mLock).
     camss::FlashControl mFlash;
     bool mFlashSession = false;

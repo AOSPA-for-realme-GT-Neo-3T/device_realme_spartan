@@ -25,11 +25,12 @@
 #include <cstring>
 #include <libyuv.h>
 #include <functional>
+#include <future>
 #include <thread>
 
 namespace camss {
 using android::base::unique_fd;
-static std::atomic_bool active{false};
+static std::atomic_bool active[kPipes]{};
 const Mode& mode(int id) {
     // Live-verified black level = 64 for all four sensors. V4L2 fourcc and mbus
     // code follow the kernel drivers, also where the real order differs. The
@@ -43,9 +44,13 @@ const Mode& mode(int id) {
         MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_RGGB,64};
     static const Mode macro{"ov02b10 ", "msm_csiphy3", 1600,1200,2000,
         MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_RGGB,64};
+    // Rows 434 to 3033 of the main mode, over a faster link.
+    static const Mode fast{"ov64b ", "msm_csiphy2", 4624,2600,5792,
+        MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_RGGB,64};
     switch (id) {
     case 1: return imx;
-    case 2: return main;
+    case kMain: return main;
+    case kFastMain: return fast;
     case 3: return macro;
     default: return hi;
     }
@@ -122,9 +127,12 @@ static void focusMetric(const uint8_t* raw, size_t len, const Mode& m, const int
     meanOut = mean;
 }
 
-bool Graph::discover(int id) {
+bool Graph::discover(int id, int pipe) {
     const Mode& m = mode(id);
-    const char *names[] = {m.sensor, m.phy, "msm_csid0", "msm_vfe0_rdi0", "msm_vfe0_video0"};
+    const std::string n = std::to_string(pipe);
+    const std::string csid = "msm_csid" + n, rdi = "msm_vfe" + n + "_rdi0",
+                      out = "msm_vfe" + n + "_video0";
+    const char *names[] = {m.sensor, m.phy, csid.c_str(), rdi.c_str(), out.c_str()};
     for (int i=0; i<8; ++i) {
         media = "/dev/media" + std::to_string(i);
         unique_fd dev(open(media.c_str(), O_RDONLY | O_CLOEXEC));
@@ -185,8 +193,19 @@ static int64_t monoNs() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
+// The rear sensors share one CCI controller, which resets as a whole when a
+// transfer to either times out (seen as a sensor powers up): try again.
+bool Route::write(unsigned id, int& value) {
+    const int want = value;
+    for (int tries = 3; ; usleep(2000)) {
+        value = want;
+        if (control(sensor, id, value, true)) return true;
+        if (--tries == 0) return false;
+    }
+}
+
 void Route::meter(const uint8_t* data, size_t len) {
-    if (sensor<0 || sensorId<0 || sensorId>3) return;
+    if (sensor<0 || !isSensorMode(sensorId)) return;
     const auto& m=mode(sensorId);
     auto before=exposure.state();
     auto state=exposure.update(data,len,m.width,m.height,m.stride,
@@ -196,7 +215,7 @@ void Route::meter(const uint8_t* data, size_t len) {
             const int id=gain ? V4L2_CID_ANALOGUE_GAIN : V4L2_CID_EXPOSURE;
             (gain ? gainChanged : linesChanged)=true;
             int applied=value;
-            return control(sensor,id,applied,true) && applied==value;
+            return write(id,applied) && applied==value;
         });
     if (state==OmniExposure::State::Failed && before!=state)
         ALOGW("Stopping %sexposure control after invalid input or failed write",m.sensor);
@@ -206,12 +225,12 @@ void Route::meter(const uint8_t* data, size_t len) {
 // row was read out (1 - y0/height) of a frame earlier and exposed for the
 // exposure time before that; the VCM needs ~20 ms to settle before then.
 int64_t Route::settleNs(const Mode& m) const {
-    constexpr int64_t kFrameNs = 33333333, kVcmNs = 20000000;
-    const int id = (sensorId >= 0 && sensorId <= 3) ? sensorId : activeSensorId;
+    constexpr int64_t kVcmNs = 20000000;
+    const int id = isSensorMode(sensorId) ? sensorId : activeSensorId;
     const int64_t lineNs = OmniExposure::timingForSensor(id).lineNs;
     const double fromTop = 1.0 - static_cast<double>(win[1]) / m.height;
     const int64_t expo = std::min<int64_t>(45000000, int64_t{exposure.exposureLines()} * lineNs);
-    return kVcmNs + static_cast<int64_t>(kFrameNs * fromTop) + expo;
+    return kVcmNs + static_cast<int64_t>(1e9 / sensorFps(id) * fromTop) + expo;
 }
 
 // The AF window: the request's region (at least an eighth of each side,
@@ -238,7 +257,7 @@ static void focusWindow(const AfControl& c, const Mode& m, int w[4]) {
 
 AfReport Route::process(const AfControl& ctl, const uint8_t* data, size_t len, int64_t frameNs,
                         const SensorControl& sensorCtl) {
-    const bool live = sensor >= 0 && sensorId >= 0 && sensorId <= 3;
+    const bool live = sensor >= 0 && isSensorMode(sensorId);
     const Mode& m = mode(live ? sensorId : activeSensorId);
     const bool usable = live && data && len == static_cast<size_t>(m.stride) * m.height;
     if (live && sensorCtl.manualExposure) {
@@ -355,25 +374,73 @@ void Route::reset() {
     enabled=0;
     close(fd);
     fd=-1;
-    active=false;
+    active[pipe]=false;
 }
 
-bool Route::start(int id, int video) {
-    if (fd>=0 || active.exchange(true)) return false;
+void Route::swap(Route& o) {
+    std::swap(fd, o.fd);
+    std::swap(pipe, o.pipe);
+    std::swap(sensor, o.sensor);
+    std::swap(sensorId, o.sensorId);
+    std::swap(activeSensorId, o.activeSensorId);
+    std::swap(lens, o.lens);
+    std::swap(exposure, o.exposure);
+    std::swap(gainChanged, o.gainChanged);
+    std::swap(linesChanged, o.linesChanged);
+    std::swap(originalGain, o.originalGain);
+    std::swap(originalExposure, o.originalExposure);
+    std::swap(enabled, o.enabled);
+    std::swap(links, o.links);
+    std::swap(af, o.af);
+    std::swap(lensMemory, o.lensMemory);
+    std::swap(win, o.win);
+    std::swap(lensWriteFailed, o.lensWriteFailed);
+}
+
+// A provider that died while streaming leaves its links enabled, and a CSIPHY or a CSID takes one
+// link only. Those that keep ours from being made go; the kernel refuses to touch one in use.
+static void dropStaleLinks(int fd, uint32_t phy, uint32_t csid) {
+    media_entity_desc e{};
+    for (;;) {
+        e.id |= MEDIA_ENT_ID_FLAG_NEXT;
+        if (ioctl(fd, MEDIA_IOC_ENUM_ENTITIES, &e)) break;
+        if (strncmp(e.name, "msm_csiphy", 10) || e.links > 32 || e.pads > 16) continue;
+        media_link_desc list[32]{};
+        media_pad_desc pads[16]{};
+        media_links_enum en{};
+        en.entity = e.id;
+        en.pads = pads;
+        en.links = list;
+        if (ioctl(fd, MEDIA_IOC_ENUM_LINKS, &en)) continue;
+        for (unsigned i = 0; i < e.links; ++i) {
+            media_link_desc& link = list[i];
+            if (!(link.flags & MEDIA_LNK_FL_ENABLED) || (link.flags & MEDIA_LNK_FL_IMMUTABLE) ||
+                (link.source.entity == phy) == (link.sink.entity == csid))
+                continue;
+            link.flags = 0;
+            const int error = ioctl(fd, MEDIA_IOC_SETUP_LINK, &link) ? errno : 0;
+            ALOGW("Stale link of %s dropped: %s", e.name, strerror(error));
+        }
+    }
+}
+
+bool Route::start(int id, int video, int usePipe) {
+    if (usePipe<0 || usePipe>=kPipes || fd>=0 || active[usePipe].exchange(true)) return false;
+    pipe=usePipe;
     auto fail=[this](const char* what) {
         ALOGE("CAMSS %s failed: %s", what, strerror(errno));
         if (fd>=0) reset();
-        else active=false;
+        else active[pipe]=false;
         return false;
     };
     Graph g;
-    if (!g.discover(id)) return fail("discover");
+    if (!g.discover(id,pipe)) return fail("discover");
     struct stat wanted{}, actual{};
     if (fstat(video,&wanted) || stat(g.video.c_str(),&actual) || wanted.st_rdev!=actual.st_rdev)
         return fail("video device");
     fd=open(g.media.c_str(), O_RDWR | O_CLOEXEC);
     if (fd<0) return fail("open media");
-    // Entity 0->1 (sensor->csiphy) is immutable; 1->2 (csiphy->csid0) and 2->3 (csid0->vfe0_rdi0) are mutable.
+    // Entity 0->1 (sensor->csiphy) is immutable; 1->2 (csiphy->csidN) and 2->3 (csidN->vfeN_rdi0) are mutable.
     for (unsigned i=1; i<=2; ++i) {
         media_link_desc list[32]{};
         media_pad_desc pads[16]{};
@@ -394,12 +461,13 @@ bool Route::start(int id, int video) {
         }
         if (!ok) return fail("topology");
     }
+    dropStaleLinks(fd, g.entities[1].id, g.entities[2].id);
     for (auto& link : links) {
         link.flags=MEDIA_LNK_FL_ENABLED;
         if (ioctl(fd, MEDIA_IOC_SETUP_LINK, &link)) return fail("enable");
         ++enabled;
     }
-    activeSensorId = (id >= 0 && id <= 3) ? id : 0;
+    activeSensorId = isSensorMode(id) ? id : 0;
     const auto& m=mode(id);
     for (unsigned i=0; i<4; ++i) {
         std::string p=node(g.entities[i],false);
@@ -415,29 +483,29 @@ bool Route::start(int id, int video) {
             f.format.width!=m.width || f.format.height!=m.height || f.format.code!=m.code)
             return fail("subdev format");
         if (i==0) {
+            // The frame length first: it limits the exposure.
+            const auto timing = OmniExposure::timingForSensor(id);
+            int blank = timing.defaultVts - static_cast<int>(m.height);
+            if (isMain(id) && !control(sub.get(), V4L2_CID_VBLANK, blank, true) && id == kFastMain)
+                return fail("frame length");
+            const auto limits = OmniExposure::limitsForSensor(id);
+            int lines = limits.startLines, gain = limits.startGain;
             if (control(sub.get(),V4L2_CID_EXPOSURE,originalExposure,false) &&
-                control(sub.get(),V4L2_CID_ANALOGUE_GAIN,originalGain,false)) {
-                int startGain = originalGain;
-                bool lowered = false;
-                if (id == 2 && originalGain > 512) {
-                    int initGain = 512;
-                    if (control(sub.get(), V4L2_CID_ANALOGUE_GAIN, initGain, true)) {
-                        startGain = initGain;
-                        lowered = true;
-                    }
-                }
-                if (exposure.startSensor(id, originalExposure, startGain)) {
-                    sensorId = id;
-                    gainChanged = lowered;
-                    sensor = sub.release();
-                } else if (lowered) {
-                    control(sub.get(), V4L2_CID_ANALOGUE_GAIN, originalGain, true);
-                }
+                control(sub.get(),V4L2_CID_ANALOGUE_GAIN,originalGain,false) &&
+                control(sub.get(),V4L2_CID_EXPOSURE,lines,true) &&
+                control(sub.get(),V4L2_CID_ANALOGUE_GAIN,gain,true) &&
+                exposure.startSensor(id, lines, gain)) {
+                sensorId = id;
+                gainChanged = gain != originalGain;
+                linesChanged = lines != originalExposure;
+                sensor = sub.release();
+            } else {
+                ALOGW("%sstarts without exposure control: %s", m.sensor, strerror(errno));
             }
         }
     }
-    // Open AK7375C AF actuator for OV64B (internal id 2) if linked via lens-focus.
-    if (id == 2) {
+    // Open AK7375C AF actuator for OV64B if linked via lens-focus.
+    if (isMain(id)) {
         lens = openLensSubdev();
         if (lens >= 0) {
             int initPos = lensMemory.hasLens() ? lensMemory.bestCode() : 1024;
@@ -467,6 +535,35 @@ void Route::seedExposure(double sceneNs, int evComp) {
     exposure.seedNeed(sceneNs);
 }
 
+double Route::totalExposureNs() const {
+    if (sensorId < 0) return -1.0;
+    return static_cast<double>(appliedExposureNs()) *
+           OmniExposure::gainXForSensor(sensorId, exposure.analogGainCode());
+}
+
+bool Route::follow(double totalNs, double sceneNs, int evComp) {
+    int lines = 0, gain = 0;
+    if (sensor < 0 || sensorId < 0 || !exposure.plan(totalNs, 0, lines, gain)) return false;
+    exposure.setEvComp(evComp);
+
+    const double now = totalExposureNs();
+    const double then = static_cast<double>(OmniExposure::linesToExposureNs(sensorId, lines)) *
+                        OmniExposure::gainXForSensor(sensorId, gain);
+    int curLines = exposure.exposureLines(), curGain = exposure.analogGainCode();
+    const bool change = std::fabs(then - now) > 0.04 * now;
+    if (change && lines != curLines) {
+        linesChanged = true;
+        if (write(V4L2_CID_EXPOSURE, lines)) curLines = lines;
+    }
+    if (change && gain != curGain) {
+        gainChanged = true;
+        if (write(V4L2_CID_ANALOGUE_GAIN, gain)) curGain = gain;
+    }
+    exposure.setManual(curLines, curGain, true);  // nobody meters it meanwhile
+    exposure.seedNeed(sceneNs);
+    return change;
+}
+
 bool format(int fd, const Mode& m, v4l2_format *fmt) {
     *fmt = {};
     fmt->type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -489,6 +586,78 @@ int dequeue(int fd, v4l2_buffer *buf) {
         return -1;
     }
     return TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_DQBUF, buf));
+}
+
+int stopQueue(int fd, std::vector<unique_fd>* dmabufs) {
+    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    int error = 0;
+    if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_STREAMOFF, &type)) < 0) error = -errno;
+    // The GPU's imports and the dma-bufs go before the buffers are freed.
+    for (const auto& b : *dmabufs)
+        if (b.get() >= 0) GpuIsp::instance().releaseImport(b.get());
+    dmabufs->clear();
+    v4l2_requestbuffers req{};
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_REQBUFS, &req)) < 0 && !error) error = -errno;
+    return error;
+}
+
+int startQueue(int fd, const Mode& m, unsigned buffers, std::vector<unique_fd>* dmabufs) {
+    dmabufs->clear();
+    v4l2_format fmt{};
+    if (!format(fd, m, &fmt)) return -EINVAL;
+    const auto fail = [&](const char* what, int error) {
+        ALOGE("%s%s failed: %s", m.sensor, what, strerror(error));
+        stopQueue(fd, dmabufs);
+        return -error;
+    };
+    v4l2_requestbuffers req{};
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    req.memory = V4L2_MEMORY_MMAP;
+    req.count = buffers;
+    if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_REQBUFS, &req)) < 0) return fail("REQBUFS", errno);
+    if (req.count < buffers) return fail("REQBUFS", ENOMEM);
+    for (unsigned i = 0; i < req.count; ++i) {
+        Buffer buffer(i);
+        if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYBUF, &buffer)) < 0) return fail("QUERYBUF", errno);
+        v4l2_exportbuffer out{};
+        out.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        out.index = i;
+        out.flags = O_RDWR | O_CLOEXEC;
+        dmabufs->emplace_back(TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_EXPBUF, &out)) < 0 ? -1 : out.fd);
+        if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QBUF, &buffer)) < 0) return fail("QBUF", errno);
+    }
+    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (ioctl(fd, VIDIOC_STREAMON, &type) < 0) return fail("STREAMON", errno);
+    return 0;
+}
+
+double centreLevel(int id, const uint8_t* raw, size_t len, double part) {
+    const Mode& m = mode(id);
+    if (!raw || len != static_cast<size_t>(m.stride) * m.height) return -1.0;
+    const bool quad = raw10_is_quad(m.pattern);
+    const raw10_bayer order = raw10_order(m.pattern);
+    const bool diagonal = order == RAW10_GBRG || order == RAW10_GRBG;
+    const unsigned gx = raw10_place(diagonal ? 0 : 1, quad), hx = raw10_place(diagonal ? 1 : 0, quad);
+    const unsigned down = raw10_place(1, quad);
+    const unsigned w = static_cast<unsigned>(m.width * part), h = static_cast<unsigned>(m.height * part);
+    const unsigned x0 = (m.width - w) / 2 & ~3u, y0 = (m.height - h) / 2 & ~3u;
+    uint64_t sum = 0;
+    unsigned count = 0, clipped = 0;
+    for (unsigned y = y0; y + 4 <= y0 + h; y += 16) {
+        const uint8_t* a = raw + static_cast<size_t>(y) * m.stride;
+        const uint8_t* b = a + static_cast<size_t>(down) * m.stride;
+        for (unsigned x = x0; x + 4 <= x0 + w; x += 16) {
+            const unsigned g1 = raw10_sample(a, x + gx), g2 = raw10_sample(b, x + hx);
+            sum += g1 + g2;
+            clipped += (g1 >= 1004) + (g2 >= 1004);
+            count += 2;
+        }
+    }
+    if (!count || clipped * 50 > count) return -1.0;
+    const double level = static_cast<double>(sum) / count - m.black;
+    return level < 16.0 ? -1.0 : level;
 }
 
 // Runs tasks on up to 4 threads, this one included. Each thread takes the
@@ -516,7 +685,8 @@ static void setFilters(int id, float noise, int edgeMode, int nrMode, raw10_isp&
     int thresh = 8, sharpen = 0;
     switch (id) {
     case 1: sharpen = 24; break;               // IMX471 front
-    case 2: sharpen = 48; break;               // OV64B main
+    case kFastMain:
+    case kMain: sharpen = 48; break;           // OV64B main
     case 3: thresh = 16; break;                // OV02B10 macro
     default: thresh = 14; break;               // HI846 ultrawide
     }
@@ -549,22 +719,45 @@ void Preview::setLight(int id, const WhiteControl& wc) {
 }
 
 // Every frame while the brightness is on the move, else every other one.
-bool Preview::measureDue(const WhiteControl& wc) const {
-    return frame < 3 || moving || frame - measured >= 2 || wc.madeNs != madeNs ||
-           wc.evComp != evComp || wc.manual != manual;
+bool Preview::measureDue(int id, const WhiteControl& wc) const {
+    // At rest 15 times a second.
+    return measureNow(wc) || frame - measured >= (sensorFps(id) > 45 ? 4u : 2u);
+}
+
+// Whether this frame itself needs its own statistics. At rest they may come a frame late.
+bool Preview::measureNow(const WhiteControl& wc) const {
+    return frame < 3 || moving || newSensor || wc.madeNs != madeNs || wc.evComp != evComp ||
+           wc.manual != manual;
 }
 
 // Statistics of this frame into the smoothed look: white balance, white level,
 // noise, and the tables that depend on them.
 bool Preview::measure(const Mode& m, int id, const uint8_t* raw, size_t len,
                       const WhiteControl& wc) {
-    const raw10_cal* cal = raw10_calibration(id);
-    if (!frame) raw10_make_shading(cal, light.mired, 1.0f, &shading);
+    if (!frame || newSensor) makeShading(m, id, 1.0f);
     raw10_stats s;
-    if (!raw10_measure(raw, len, m.stride, m.width, m.height, m.pattern, m.black, cal, &shading,
-                       wc.outdoor, &s))
-        return false;
-    const float steps = frame > measured ? static_cast<float>(frame - measured) : 1.0f;
+    if (!statistics(m, id, raw, len, wc, &s)) return false;
+    look(m, id, s, wc, frame);
+    return true;
+}
+
+bool Preview::statistics(const Mode& m, int id, const uint8_t* raw, size_t len,
+                         const WhiteControl& wc, raw10_stats* s) const {
+    return raw10_measure(raw, len, m.stride, m.width, m.height, m.pattern, m.black,
+                         raw10_calibration(id), &shading, wc.outdoor, s);
+}
+
+// The calibration is for the whole height of the sensor.
+void Preview::makeShading(const Mode& m, int id, float strength) {
+    raw10_make_shading(raw10_calibration(id), light.mired, strength, &shading);
+    const unsigned all = mode(kMain).height;
+    if (id == kFastMain) raw10_crop_shading(&shading, (all - m.height) / 2, m.height, all);
+}
+
+// at: the number of the frame that the statistics are of.
+void Preview::look(const Mode& m, int id, const raw10_stats& s, const WhiteControl& wc, unsigned at) {
+    const raw10_cal* cal = raw10_calibration(id);
+    const float steps = at > measured ? static_cast<float>(at - measured) : 1.0f;
     // The share of a change that is taken on, for a time constant in frames.
     const auto share = [&](float frames) {
         return !frame ? 1.0f : 1.0f - std::exp(-steps / frames);
@@ -603,14 +796,15 @@ bool Preview::measure(const Mode& m, int id, const uint8_t* raw, size_t len,
     madeNs = wc.madeNs;
     evComp = wc.evComp;
     manual = wc.manual;
-    measured = frame;
-    noise += share(6.0f) * (raw10_noise_codes(&s, whiteLevel) - noise);
+    measured = at;
+    // The noise is the sensor's own.
+    noise += (newSensor ? 1.0f : share(6.0f)) * (raw10_noise_codes(&s, whiteLevel) - noise);
+    newSensor = false;
     // The corners' gain would lift their noise: correct them less in the dark,
     // as the stock tuning does.
     const float dark = std::clamp((noise - 4.0f) / 6.0f, 0.0f, 1.0f);
-    raw10_make_shading(cal, light.mired, 1.0f - 0.65f * dark, &shading);
+    makeShading(m, id, 1.0f - 0.65f * dark);
     raw10_tone_curve(0.045f - 0.02f * dimness(), tone);
-    return true;
 }
 
 raw10_isp Preview::tuning(const Mode& m, int id, int edgeMode, int nrMode) const {
@@ -631,11 +825,11 @@ raw10_isp Preview::tuning(const Mode& m, int id, int edgeMode, int nrMode) const
 int Preview::convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w, unsigned h,
                      void *y, size_t pitch, void *cb, void *cr, size_t cp, int dmabuf,
                      int edgeMode, int nrMode, const WhiteControl& white, GpuOutput* outputs,
-                     unsigned outputCount, bool copyOut) {
+                     unsigned outputCount, bool copyOut, unsigned slot) {
     // RAW10 pixel order alone cannot identify the sensor. Reject ambiguous frames.
     const Mode *selected=nullptr;
     int selectedId = -1;
-    for (int id=0; id<4; ++id) {
+    for (int id=0; id<kSensorModes; ++id) {
         const Mode& entry=mode(id);
         if (fourcc==entry.fourcc && w==entry.width/2 && h==entry.height/2 &&
             len==entry.stride*entry.height) {
@@ -649,7 +843,26 @@ int Preview::convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w
     if (!raw || !y || !cb || !cr || fourcc!=m.fourcc || w!=m.width/2 || h!=m.height/2 ||
         len!=m.height*m.stride || pitch<w || cp<w/2 || pitch>65536 || cp>65536) return -EINVAL;
     setLight(selectedId, white);
-    if (measureDue(white) && !measure(m, selectedId, raw, len, white)) return -EINVAL;
+    // At rest the statistics are made while the GPU works, for the next frame's look.
+    std::future<bool> beside;
+    raw10_stats stats;
+    if (gpu && measureDue(selectedId, white) && !measureNow(white))
+        beside = std::async(std::launch::async, [&] {
+            return statistics(m, selectedId, raw, len, white, &stats);
+        });
+    else if (measureDue(selectedId, white) && !measure(m, selectedId, raw, len, white))
+        return -EINVAL;
+    const int result = convertFrame(m, selectedId, raw, len, y, pitch, cb, cr, cp, dmabuf, edgeMode,
+                                    nrMode, white, outputs, outputCount, copyOut, slot);
+    if (beside.valid() && beside.get()) look(m, selectedId, stats, white, frame - 1);
+    return result;
+}
+
+int Preview::convertFrame(const Mode& m, int selectedId, const uint8_t* raw, size_t len, void* y,
+                          size_t pitch, void* cb, void* cr, size_t cp, int dmabuf, int edgeMode,
+                          int nrMode, const WhiteControl& white, GpuOutput* outputs,
+                          unsigned outputCount, bool copyOut, unsigned slot) {
+    const unsigned w = m.width / 2, h = m.height / 2;
     ++frame;
     const raw10_isp isp = tuning(m, selectedId, edgeMode, nrMode);
     uint8_t* const py = static_cast<uint8_t*>(y);
@@ -672,6 +885,7 @@ int Preview::convert(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w
         f.cStride = cp;
         f.outputs = outputs;
         f.outputCount = outputCount;
+        f.slot = slot;
         const bool check = gpuFrames == 0;
         f.copyOut = copyOut || check;
         GpuIsp& g = GpuIsp::instance();
@@ -788,33 +1002,36 @@ static double msBetween(std::chrono::steady_clock::time_point a,
 }
 
 // The bytes gpu_scale.comp must give for one plane of an output (channel 0: Y,
-// 1: Cb, 2: Cr), counted where they differ.
-static size_t scaleDiffers(const GpuOutput& o, int channel, const uint8_t* src, size_t pitch) {
-    const int half = channel ? 2 : 1;
+// 1: Cb, 2: Cr), counted where they differ. src: the plane it is made from, with
+// step bytes from sample to sample; mapped: already in limited range.
+static size_t scaleDiffers(const GpuOutput& o, int channel, const uint8_t* src, size_t pitch,
+                           int step = 1, bool mapped = false) {
+    const int half = channel ? 2 : 1, gotStep = channel && o.nv12 ? 2 : 1;
     const uint8_t* got = channel == 0 ? o.y : channel == 1 ? o.cb : o.cr;
     const size_t gotPitch = channel ? o.cStride : o.yStride;
-    const int loX = o.cropX / half, loY = o.cropY / half, w = o.width / half, h = o.height / half;
-    const int hiX = loX + o.cropW / half - 1, hiY = loY + o.cropH / half - 1;
-    const int dx = static_cast<int>((static_cast<int64_t>(o.cropW / half) << 16) / w);
-    const int dy = static_cast<int>((static_cast<int64_t>(o.cropH / half) << 16) / h);
+    const int w = o.width / half, h = o.height / half;
+    const ScaleAxis ax = scaleAxis(o.cropX, o.cropW, o.x16, o.w16, o.width, half);
+    const ScaleAxis ay = scaleAxis(o.cropY, o.cropH, o.y16, o.h16, o.height, half);
+    const int loX = ax.lo, hiX = ax.hi, loY = ay.lo, hiY = ay.hi;
     size_t differ = 0;
     for (int r = 0; r < h; ++r) {
-        const int fy = std::clamp((loY << 16) + dy / 2 - 32768 + r * dy, loY << 16, hiY << 16);
+        const int fy = std::clamp(ay.start + r * ay.step, loY << 16, hiY << 16);
         const uint8_t* top = src + static_cast<size_t>(fy >> 16) * pitch;
         const uint8_t* bot = src + static_cast<size_t>(std::min((fy >> 16) + 1, hiY)) * pitch;
         const int wy = (fy >> 8) & 255;
         for (int c = 0; c < w; ++c) {
-            const int fx = std::clamp((loX << 16) + dx / 2 - 32768 + c * dx, loX << 16, hiX << 16);
-            const int a = fx >> 16, b = std::min(a + 1, hiX), wx = (fx >> 8) & 255;
+            const int fx = std::clamp(ax.start + c * ax.step, loX << 16, hiX << 16);
+            const int a = (fx >> 16) * step, b = std::min((fx >> 16) + 1, hiX) * step;
+            const int wx = (fx >> 8) & 255;
             int v = ((top[a] * (256 - wx) + top[b] * wx) * (256 - wy) +
                      (bot[a] * (256 - wx) + bot[b] * wx) * wy + 32768) >> 16;
-            if (o.limited && !channel) {
+            if (o.limited && !mapped && !channel) {
                 v = 16 + (v * 219 + 127) / 255;
-            } else if (o.limited) {
+            } else if (o.limited && !mapped) {
                 const int s = (v - 128) * 224;
                 v = 128 + (s + (s >= 0 ? 127 : -127)) / 255;
             }
-            differ += got[static_cast<size_t>(r) * gotPitch + static_cast<size_t>(c)] != v;
+            differ += got[static_cast<size_t>(r) * gotPitch + static_cast<size_t>(c * gotStep)] != v;
         }
     }
     return differ;
@@ -831,7 +1048,7 @@ int checkGpu() {
     const unique_fd heap(open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC));
     int failed = 0;
     uint32_t seed = 1;
-    for (int id = 0; id < 4; ++id) {
+    for (int id = 0; id < kSensorModes; ++id) {
         const Mode& m = mode(id);
         const unsigned w = m.width / 2, h = m.height / 2;
         const size_t len = static_cast<size_t>(m.stride) * m.height;
@@ -933,6 +1150,11 @@ int checkGpu() {
                 outs[i].height = size[i][1];
                 outs[i].limited = i == 1;
             }
+            // The 4x zoom at 4.1, to a fraction of a pixel.
+            outs[3].w16 = static_cast<int32_t>(iw * 65536.0 / 4.1);
+            outs[3].h16 = static_cast<int32_t>(iw * 65536.0 * 9 / 16 / 4.1);
+            outs[3].x16 = static_cast<int32_t>((int64_t{iw} << 16) - outs[3].w16) / 2;
+            outs[3].y16 = static_cast<int32_t>((int64_t{ih} << 16) - outs[3].h16) / 2;
             size_t bad = 0;
             double scaleMs = 0.0, pairMs = 0.0;
             for (int i = 0; i < 6; ++i) {
@@ -980,6 +1202,72 @@ int checkGpu() {
                    rfg || rfc || fdiffer ? "FAIL" : "PASS", m.sensor, m.width, m.height,
                    msBetween(tf0, tf1), msBetween(tf1, tf2), fdiffer);
             if (rfg || rfc || fdiffer) failed = 1;
+
+            // A 4K recording: the 16:9 part of the frame as NV12, the
+            // viewfinder's picture made from that, a crop without scaling, and
+            // the viewfinder's picture straight from the frame.
+            const int fw = static_cast<int>(m.width), fh = static_cast<int>(m.height);
+            const int vh = fw * 9 / 32 * 2, sw = std::min(fw, 3840), sh = sw * 9 / 32 * 2;
+            GpuOutput vo[4];
+            vo[0].cropY = (fh - vh) / 4 * 2;
+            vo[0].cropW = fw;
+            vo[0].cropH = vh;
+            vo[0].width = 3840;
+            vo[0].height = 2160;
+            vo[1].cropW = vo[0].width;
+            vo[1].cropH = vo[0].height;
+            vo[1].width = 1920;
+            vo[1].height = 1080;
+            vo[1].from = 0;
+            for (int i = 0; i < 2; ++i) vo[i].limited = vo[i].nv12 = true;
+            vo[2].cropX = (fw - sw) / 64 * 32;  // so that it is only copied
+            vo[2].cropY = (fh - sh) / 4 * 2;
+            vo[2].cropW = vo[2].width = sw;
+            vo[2].cropH = vo[2].height = sh;
+            vo[3] = vo[0];
+            vo[3].nv12 = false;
+            vo[3].width = 1920;
+            vo[3].height = 1080;
+            size_t vdiffer = 0, vbad = 0;
+            GpuIsp::Timing vt[3];
+            for (int i = 0; i < 5; ++i) {
+                // First the whole frame, then the parts; then the timing of a
+                // scaled and of a cropped recording.
+                g.takeTiming();
+                GpuOutput* const first = i == 3 ? vo + 2 : vo;
+                const int rg = onGpu.convertFull(
+                        m.fourcc, raw, len, m.width, m.height, i ? nullptr : fa.data(), m.width,
+                        i ? nullptr : fa.data() + fys, i ? nullptr : fa.data() + fys + fcs,
+                        m.width / 2, 1, 1, {}, buf.get(), true, i ? first : nullptr,
+                        !i ? 0 : i == 1 ? 4 : i == 3 ? 1 : 2, !i);
+                vt[i > 2 ? i - 2 : 0] = g.takeTiming();
+                const int rc = i > 1 ? 0 : onCpu.convertFull(
+                        m.fourcc, raw, len, m.width, m.height, fb.data(), m.width,
+                        fb.data() + fys, fb.data() + fys + fcs, m.width / 2, 1, 1, {}, -1, true);
+                if (rg || rc) {
+                    printf("FAIL %s: video returned %d (GPU) %d (CPU)\n", m.sensor, rg, rc);
+                    return 1;
+                }
+                if (!i)
+                    for (size_t k = 0; k < fa.size(); ++k) vdiffer += fa[k] != fb[k];
+                for (int c = 0; i == 1 && c < 3; ++c) {
+                    const uint8_t* const src = fb.data() + (c ? fys : 0) + (c == 2 ? fcs : 0);
+                    const size_t pitch = c ? m.width / 2 : m.width;
+                    vbad += scaleDiffers(vo[0], c, src, pitch) + scaleDiffers(vo[2], c, src, pitch) +
+                            scaleDiffers(vo[3], c, src, pitch) +
+                            scaleDiffers(vo[1], c, c == 0 ? vo[0].y : c == 1 ? vo[0].cb : vo[0].cr,
+                                         c ? vo[0].cStride : vo[0].yStride, c ? 2 : 1, true);
+                }
+            }
+            printf("%s %svideo: %zu bytes of the frame and %zu of the outputs differ\n",
+                   vdiffer || vbad ? "FAIL" : "PASS", m.sensor, vdiffer, vbad);
+            for (int i = 1; i < 3; ++i)
+                printf("     %s: GPU %.1f ms (demosaic %.2f, chroma %.2f, denoise %.2f, "
+                       "sharpen %.2f, scale %.2f)\n",
+                       i == 1 ? "cropped to 16:9 without scaling" : "scaled to 4K, with a 1080p viewfinder",
+                       vt[i].gpuMs, vt[i].passMs[0], vt[i].passMs[1], vt[i].passMs[2],
+                       vt[i].passMs[3], vt[i].passMs[4]);
+            if (vdiffer || vbad) failed = 1;
         }
         if (buf.get() >= 0) munmap(raw, len);
         g.releaseImports();
@@ -991,10 +1279,11 @@ int checkGpu() {
 
 int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsigned w, unsigned h,
                          void *y, size_t pitch, void *cb, void *cr, size_t cp, int edgeMode,
-                         int nrMode, const WhiteControl& white) {
+                         int nrMode, const WhiteControl& white, int dmabuf, bool video,
+                         GpuOutput* outputs, unsigned outputCount, bool copyOut, unsigned slot) {
     const Mode *selected=nullptr;
     int selectedId = -1;
-    for (int id=0; id<4; ++id) {
+    for (int id=0; id<kSensorModes; ++id) {
         const Mode& entry=mode(id);
         if (fourcc==entry.fourcc && w==entry.width && h==entry.height &&
             len==entry.stride*entry.height) {
@@ -1003,21 +1292,34 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
             selectedId = id;
         }
     }
-    if (!selected || !raw || !y || !cb || !cr || pitch<w || cp<w/2 || pitch>65536 || cp>65536)
+    const bool planes = y && cb && cr;
+    if (!selected || !raw || (copyOut && !planes) ||
+        (planes && (pitch<w || cp<w/2 || pitch>65536 || cp>65536)))
         return -EINVAL;
     const auto& m=*selected;
     setLight(selectedId, white);
-    if (!frame) {
+    std::future<bool> beside;  // see convert()
+    raw10_stats stats;
+    if (video) {
+        if (gpu && measureDue(selectedId, white) && !measureNow(white))
+            beside = std::async(std::launch::async, [&] {
+                return statistics(m, selectedId, raw, len, white, &stats);
+            });
+        else if (measureDue(selectedId, white) && !measure(m, selectedId, raw, len, white))
+            return -EINVAL;
+        ++frame;
+    } else if (!frame) {
         // No preview frame yet: measure this one.
         if (!measure(m, selectedId, raw, len, white)) return -EINVAL;
         frame = 1;
     }
-    const raw10_isp isp = tuning(m, selectedId, edgeMode, nrMode);
+    raw10_isp isp = tuning(m, selectedId, edgeMode, nrMode);
+    isp.video = video;
     if (gpu) {
         GpuFrame gf;
         gf.raw = raw;
         gf.len = len;
-        gf.dmabuf = -1;
+        gf.dmabuf = dmabuf;
         gf.width = m.width;
         gf.height = m.height;
         gf.stride = m.stride;
@@ -1028,15 +1330,28 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
         gf.cb = static_cast<uint8_t*>(cb);
         gf.cr = static_cast<uint8_t*>(cr);
         gf.cStride = cp;
-        if (GpuIsp::instance().convertFull(gf)) return 0;
+        gf.outputs = outputs;
+        gf.outputCount = outputCount;
+        gf.slot = slot;
+        gf.copyOut = copyOut;
+        const bool made = GpuIsp::instance().convertFull(gf);
+        if (beside.valid() && beside.get()) look(m, selectedId, stats, white, frame - 1);
+        if (made) return 0;
+        isp = tuning(m, selectedId, edgeMode, nrMode);
+        isp.video = video;
     }
+    if (!planes) return -ENODEV;
     const camera_plane py{static_cast<uint8_t*>(y), pitch*h, pitch};
     const camera_plane pu{static_cast<uint8_t*>(cb), cp*(h/2), cp};
     const camera_plane pv{static_cast<uint8_t*>(cr), cp*(h/2), cp};
     const size_t ys = static_cast<size_t>(w)*h;
-    fullScratch.resize(isp.denoise_y_wide ? 2*ys : ys);
+    // The luma goes py -> pt (-> ps) -> py; for video the last step does the
+    // first one's work too.
+    const bool wideY = isp.denoise_y_wide, three = wideY && !video;
+    fullScratch.resize(three ? 2*ys : ys);
     const camera_plane pt{fullScratch.data(), ys, w};
-    const camera_plane ps = isp.denoise_y_wide ? camera_plane{fullScratch.data() + ys, ys, w} : pt;
+    const camera_plane ps = three ? camera_plane{fullScratch.data() + ys, ys, w} : pt;
+    const camera_plane luma = video && !wideY ? pt : py;
     // Each step runs as parallel tasks; steps are separated by a join.
     constexpr unsigned kBands = 4;
     auto rows = [&](unsigned i, size_t& r0, size_t& r1) {
@@ -1049,14 +1364,15 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
             size_t r0, r1;
             rows(i, r0, r1);
             return raw10_to_i420_full_rows(raw,len,m.stride,m.width,m.height,m.pattern,&isp,
-                                           r0,r1,py,pu,pv);
+                                           r0,r1,luma,pu,pv);
         });
-        denoise.push_back([&, i] {
-            size_t r0, r1;
-            rows(i, r0, r1);
-            return raw10_full_luma_rows(&isp,w,h,0,py,pt,r0,r1);
-        });
-        if (isp.denoise_y_wide)
+        if (!video || wideY)
+            denoise.push_back([&, i] {
+                size_t r0, r1;
+                rows(i, r0, r1);
+                return raw10_full_luma_rows(&isp,w,h,video ? 2 : 0,py,pt,r0,r1);
+            });
+        if (three)
             wide.push_back([&, i] {
                 size_t r0, r1;
                 rows(i, r0, r1);
@@ -1065,7 +1381,7 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
         sharpen.push_back([&, i] {
             size_t r0, r1;
             rows(i, r0, r1);
-            return raw10_full_luma_rows(&isp,w,h,1,ps,py,r0,r1);
+            return raw10_full_luma_rows(&isp,w,h,video ? 3 : 1,ps,py,r0,r1);
         });
     }
     denoise.push_back([&] { return raw10_full_chroma(&isp,w,h,pu); });

@@ -25,6 +25,7 @@ class OmniExposure {
         case 0: return SensorTiming{13194, 2526, 6, 6, 2524, 0, 240, 8, 2524, 0};     // hi846 UW (3800/288M)
         case 1: return SensorTiming{8856, 3762, 10, 4, 3752, 0, 960, 1, 1000, 0};     // imx471 front 16MP (5120/578.133M)
         case 2: return SensorTiming{8125, 4102, 38, 4, 4064, 256, 3840, 1, 4064, 512}; // ov64b main (936/115.2M)
+        case 4: return SensorTiming{6042, 2758, 38, 4, 2720, 256, 3840, 1, 2720, 512}; // ov64b 60 fps (696/115.2M)
         case 3: return SensorTiming{27000, 1222, 22, 4, 1200, 16, 240, 1, 538, 16};   // ov02b10 macro
         default: return SensorTiming{9500, 3508, 38, 4, 1200, 16, 240, 1, 538, 16};
         }
@@ -33,6 +34,7 @@ class OmniExposure {
         switch (id) {
         case 0: return 1.0 + code / 16.0;
         case 1: return 1024.0 / std::max(1, 1024 - code);
+        case 4:
         case 2: return code / 256.0;
         case 3: return code / 16.0;
         default: return 1.0;
@@ -48,6 +50,7 @@ class OmniExposure {
         switch (id) {
         case 0: code = static_cast<int>(((g - 1.0) * 16.0) + 4.0) / 8 * 8; break;
         case 1: code = static_cast<int>(std::lround(1024.0 - 1024.0 / g)); break;
+        case 4:
         case 2: code = static_cast<int>(std::lround(g * 256.0)); break;
         case 3: code = static_cast<int>(std::lround(g * 16.0)); break;
         default: break;
@@ -81,6 +84,7 @@ class OmniExposure {
         case 0: return Limits{2524, 0, 128, 2524, 0, 8};   // hi846 ultrawide (cap 9x gain to reduce noise)
         case 1: return Limits{3752, 0, 640, 1000, 0, 1};   // imx471 front 16MP (exact V4L2 max=3752)
         case 2: return Limits{4064, 256, 1536, 4064, 512, 1}; // ov64b main (start at 2x gain, cap 6x)
+        case 4: return Limits{2720, 256, 3072, 2720, 512, 1}; // ov64b 60 fps (half the time, so 12x gain)
         case 3: return Limits{1200, 16, 112, 538, 16, 1};  // ov02b10 macro (cap 7x gain to reduce noise)
         default: return Limits{0, 0, 0, 0, 0, 1};
         }
