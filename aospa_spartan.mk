@@ -9,6 +9,11 @@
 # none of the CAF HALs are pulled in.
 TARGET_BOARD_PLATFORM := qcom
 
+# The display and Bluetooth drivers are those of mainline (switch of PenguinOS, unknown to AOSPA)
+ifneq ($(wildcard bootable/recovery/minui/graphics_drm_generic.cpp),)
+TARGET_DISABLE_QTI_HOOKS := true
+endif
+
 # Inherit from those products. Most specific first.
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base_telephony.mk)
