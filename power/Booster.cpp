@@ -18,8 +18,11 @@ using namespace std::chrono_literals;
 
 namespace {
 
-/* uclamp.min in percent of the fastest core. The small cores reach 25, the big ones 76. */
-constexpr int kInteraction = 25;
+/*
+ * uclamp.min in percent of the fastest core. The small cores reach 25, the big ones 76.
+ * With 25 the shade of PenguinOS had single frames of 105 ms, with 50 of 65 to 77 ms.
+ */
+constexpr int kInteraction = 50;
 constexpr int kLaunch = 60;
 
 /* Android gives a duration for flings only. The finger may rest before it moves again. */
