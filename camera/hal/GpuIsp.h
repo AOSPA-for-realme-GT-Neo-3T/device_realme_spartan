@@ -28,6 +28,7 @@ struct GpuOutput {
     // convert() with outputs in the same slot.
     const uint8_t *y = nullptr, *cb = nullptr, *cr = nullptr;
     size_t yStride = 0, cStride = 0;
+    int range = 0;  // of a picture not made here: 1 to be widened to full range, -1 to limited
 };
 
 // How gpu_scale.comp samples a plane along one axis: the crop's first and last

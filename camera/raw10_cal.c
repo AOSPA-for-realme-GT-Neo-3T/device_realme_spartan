@@ -387,6 +387,6 @@ static const struct raw10_cal cals[4] = {
 
 const struct raw10_cal *raw10_calibration(int sensor)
 {
-    /* 4: the main sensor's fast mode */
-    return &cals[sensor == 4 ? 2 : sensor >= 0 && sensor < 4 ? sensor : 0];
+    /* 4 and 5: the main sensor's fast modes */
+    return &cals[sensor == 4 || sensor == 5 ? 2 : sensor >= 0 && sensor < 4 ? sensor : 0];
 }

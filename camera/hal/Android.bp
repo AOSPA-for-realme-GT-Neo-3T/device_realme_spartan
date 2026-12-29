@@ -29,6 +29,7 @@ cc_binary {
         "provider.cpp",
         "Camss.cpp",
         "GpuIsp.cpp",
+        "HwIsp.cpp",
         "ExternalCameraDevice.cpp",
         "ExternalCameraDeviceSession.cpp",
         "ExternalCameraOfflineSession.cpp",

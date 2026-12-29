@@ -83,7 +83,7 @@ class StrPool:
         return self.index[s]
 
 
-def build_feature_table(config: dict, version: str = "2026122801") -> bytes:
+def build_feature_table(config: dict, version: str = "2026122803") -> bytes:
     pool = StrPool()
     mode_entries = bytearray()
     for mode_name, cam_types in config.items():
@@ -227,10 +227,16 @@ def f_video_size(rng="video_size_1080p,video_size_720p"):
 
 VIDEO_REAR = "video_size_4kuhd,video_size_1080p,video_size_720p"
 
-def f_fps(sdk="video_30fps,video_60fps", menu="30,60"):
+def f_fps(sdk="video_30fps,video_60fps,video_120fps", menu="30,60,120"):
     # The first entry is what the camera library checks, the second is the menu.
     return [("com.oplus.configure.video.fps", "com.oplus.configure.video.fps", sdk, "video_30fps", "", "String"),
             ("com.oplus.configure.video.fps", "pref_video_fps_key", menu, "30", "", "String")]
+
+def f_slow(sdk="video_120fps", menu="120"):
+    # Size and rate of slow motion; the last two are the menu.
+    return [("com.oplus.configure.video.fps", "com.oplus.configure.video.fps", sdk, "video_120fps", "", "String"),
+            ("com.oplus.configure.video.fps", "pref_slow_video_rear_fps_v2_key", menu, "120", "", "String"),
+            ("com.oplus.camera.feature.video_size", "pref_slow_video_size_key", "video_size_1080p,video_size_720p", "video_size_1080p", "", "String")]
 
 def f_flash(rng="off,auto,on,torch"):
     return ("com.oplus.preview.flash.mode", "pref_camera_flashmode_key", rng, "off", "", "String")
@@ -268,6 +274,13 @@ CONFIG = {
         "rear_main":  [z("[1.0~8.0]"), f_focus(), f_video_size(VIDEO_REAR), *f_fps(), f_flash("off,torch"), f_assist()],
         "rear_wide":  [z("[1.0~4.0]"), f_focus(), f_video_size(), *f_fps("video_30fps", "30"), f_flash("off,torch"), f_assist()],
         "front_main": [z("[1.0~2.0]"), f_focus(), f_video_size(), *f_fps("video_30fps", "30"), f_assist()],
+    },
+    "slowvideo_mode": {
+        "rear_main":  [z("[1.0~8.0]"), f_focus(), *f_slow(), f_flash("off,torch"), f_assist()],
+    },
+    "fastvideo_mode": {
+        "rear_main":  [z("[1.0~8.0]"), f_focus(), f_flash("off,torch"), f_assist()],
+        "front_main": [z("[1.0~2.0]"), f_focus(), f_assist()],
     },
     "professional_mode": {
         "rear_sat":   [z("[0.6~8.0]"), f_focus(), f_ratio(), f_flash("off,auto,on,torch"), f_raw(), f_capture_params(), f_assist()],

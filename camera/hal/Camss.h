@@ -11,6 +11,7 @@
 #include "OmniExposure.h"
 #include "Autofocus.h"
 #include "GpuIsp.h"
+#include "HwIsp.h"
 
 namespace camss {
 struct Mode {
@@ -19,12 +20,15 @@ struct Mode {
     raw10_bayer pattern;
     int black;
 };
-// Internal sensor ids: 0 HI846, 1 IMX471, 2 OV64B, 3 OV02B10. kFastMain is the
-// OV64B once more, with 60 frames a second of its 16:9 middle.
-constexpr int kMain = 2, kFastMain = 4, kSensorModes = 5;
-constexpr bool isMain(int id) { return id == kMain || id == kFastMain; }
+// Internal sensor ids: 0 HI846, 1 IMX471, 2 OV64B, 3 OV02B10. The OV64B twice
+// more: kFastMain gives 60 frames a second of its 16:9 middle, kHighMain 120 of
+// the same view with 2x2 pixels put together.
+constexpr int kMain = 2, kFastMain = 4, kHighMain = 5, kSensorModes = 6;
+constexpr bool isMain(int id) { return id == kMain || id == kFastMain || id == kHighMain; }
 constexpr bool isSensorMode(int id) { return id >= 0 && id < kSensorModes; }
-constexpr double sensorFps(int id) { return id == kFastMain ? 60.0 : 30.0; }
+constexpr double sensorFps(int id) { return id == kHighMain ? 120.0 : id == kFastMain ? 60.0 : 30.0; }
+// The OV64B's mode for a frame rate.
+constexpr int mainModeFor(int fps) { return fps > 90 ? kHighMain : fps > 45 ? kFastMain : kMain; }
 const Mode& mode(int id);
 // Nominal optics per internal sensor id, for the view angle apps derive from
 // ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS and ANDROID_SENSOR_INFO_PHYSICAL_SIZE
@@ -37,6 +41,7 @@ inline Optics optics(int id) {
     switch (id) {
     case 1: return {3.33f, 2.45f, 4.656f, 3.496f, 4.0f};  // IMX471 front, 4656x3496 at 1.0 um
     case kFastMain:
+    case kHighMain:
     case kMain: return {4.71f, 1.79f, 6.474f, 4.855f, 8.0f};  // OV64B main, 9248x6936 at 0.7 um
     case 3: return {1.81f, 2.40f, 2.800f, 2.100f, 4.0f};  // OV02B10 macro, 1600x1200 at 1.75 um
     default: return {1.35f, 2.25f, 3.656f, 2.742f, 4.0f};  // HI846 ultra wide (119 deg diagonal), 3264x2448 at 1.12 um
@@ -73,6 +78,7 @@ struct Graph {
     std::string media, video;
     std::array<media_entity_desc,5> entities{};
     bool discover(int id, int pipe = 0);
+    bool discover(int id, int pipe, bool pixels);
 };
 // One request's AF controls (ANDROID_CONTROL_AF_* values). The region is in
 // active-array coordinates, which are the RAW frame's (the sensor mode).
@@ -206,14 +212,18 @@ class Route {
 bool format(int fd, const Mode& m, v4l2_format *fmt);
 // CAMSS uses the multi-planar API with one packed plane. Keep plane storage
 // alive through QUERYBUF/DQBUF and the matching QBUF.
+// hw: of a node with the hardware's pictures (HwIsp). plane is the RAW frame's.
 struct Buffer : v4l2_buffer {
-    v4l2_plane plane{};
-    explicit Buffer(unsigned i=0) : v4l2_buffer{} {
+    v4l2_plane planes[HwIsp::kPlanes]{};
+    v4l2_plane& plane;
+    explicit Buffer(unsigned i=0, bool hw=false)
+        : v4l2_buffer{}, plane(planes[hw ? HwIsp::kRaw : 0]) {
         index=i;
         type=V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         memory=V4L2_MEMORY_MMAP;
-        length=1;
-        m.planes=&plane;
+        length=hw ? HwIsp::kPlanes : 1;
+        if (hw) flags = V4L2_BUF_FLAG_NO_CACHE_CLEAN;  // nobody writes there but the hardware
+        m.planes=planes;
     }
     Buffer(const Buffer&)=delete;
     Buffer& operator=(const Buffer&)=delete;
@@ -222,8 +232,10 @@ int dequeue(int fd, v4l2_buffer *buf);
 // Sets a video node's format and buffers for a routed sensor and starts it;
 // the buffers' dma-bufs (-1: none) go to dmabufs. After a failure, as after
 // stopQueue(), the node has no buffers. Both return 0 or -errno.
-int startQueue(int fd, const Mode& m, unsigned buffers, std::vector<android::base::unique_fd>* dmabufs);
-int stopQueue(int fd, std::vector<android::base::unique_fd>* dmabufs);
+// hw makes the pictures of plan along with the frames, on a node that can.
+int startQueue(int fd, int id, unsigned buffers, std::vector<android::base::unique_fd>* dmabufs,
+               HwIsp* hw, const HwIsp::Plan& plan);
+int stopQueue(int fd, std::vector<android::base::unique_fd>* dmabufs, HwIsp* hw);
 // Mean green level above black in the centred part (0 .. 1 of each side) of a
 // RAW frame; -1 if it is too dark or clipped to compare sensors with.
 double centreLevel(int id, const uint8_t* raw, size_t len, double part);
@@ -265,6 +277,26 @@ class Preview {
                     const WhiteControl& white = {}, int dmabuf = -1, bool video = false,
                     GpuOutput* outputs = nullptr, unsigned outputCount = 0, bool copyOut = true,
                     unsigned slot = 0);
+    // For pictures that the hardware makes: keeps the look up to date with this frame, given in the
+    // sensor mode's size, and returns it. The tables in it are this object's.
+    bool follow(unsigned fourcc, const uint8_t* raw, size_t len, unsigned width, unsigned height,
+                int edgeMode, int nrMode, const WhiteControl& white, raw10_isp* isp);
+    // The look as it is.
+    raw10_isp lookNow(int id) const { return tuning(mode(id), id, 1, 1); }
+    HwIsp::Noise noiseNow() const { return rawNoise; }
+    float noiseCodes() const { return noise; }  // see setFilters()
+    // The exposure that the look is for.
+    double exposureNow() const { return madeNs; }
+    // So little noise that the hardware's picture needs no smoothing of the colours.
+    bool clean() {
+        isClean = noise < (isClean ? 5.0f : 4.0f);
+        return isClean;
+    }
+    // In a very dark scene the GPU's noise reduction is better than the hardware's.
+    bool noisy() {
+        inDark = noise > (inDark ? 7.5f : 9.0f);
+        return inDark;
+    }
     // The light's colour temperature as estimated, to 10 K.
     int kelvin() const { return static_cast<int>(1e5f / light.mired + 0.5f) * 10; }
 
@@ -276,6 +308,8 @@ class Preview {
     float noise = 2.0f;         // see raw10_noise_codes()
     uint8_t tone[RAW10_TONE_N]{};
     raw10_shading shading{};
+    HwIsp::Noise rawNoise;
+    bool inDark = false, isClean = false;
     unsigned frame = 0;
     // The frame measured last, what it was made with, and whether the
     // brightness still moves.

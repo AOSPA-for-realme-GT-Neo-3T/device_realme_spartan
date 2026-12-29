@@ -15,7 +15,7 @@
     "VendorTag": "com.oplus.video.ultrawide.support",
     "Type": "Byte",
     "Count": "1",
-    "Value": "1"
+    "Value": "0"
   },
   {
     "VendorTag": "com.oplus.feature.video.sat.support",
@@ -99,7 +99,7 @@
     "VendorTag": "com.oplus.feature.fast.video.support",
     "Type": "Byte",
     "Count": "1",
-    "Value": "0"
+    "Value": "1"
   },
   {
     "VendorTag": "com.oplus.feature.panorama.support",
@@ -117,7 +117,7 @@
     "VendorTag": "com.oplus.camera.mode.data.db.version",
     "Type": "Int32",
     "Count": "1",
-    "Value": "2"
+    "Value": "3"
   },
   {
     "VendorTag": "com.oplus.rear.portrait.blur.in.hal",
@@ -243,7 +243,7 @@
     "VendorTag": "com.oplus.feature.slow.video.support",
     "Type": "Byte",
     "Count": "1",
-    "Value": "0"
+    "Value": "1"
   },
   {
     "VendorTag": "com.oplus.feature.ultra.night.video.support",
@@ -364,5 +364,107 @@
     "Type": "Int32",
     "Count": "1",
     "Value": "300"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.1080p.120fps.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.1080p120fps.max.zoom.list",
+    "Type": "Float",
+    "Count": "4",
+    "Value": "1.0,8.0,8.0,8.0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.4k.120fps.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.120fps.camera.main.only.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.1080p.120fps.zoom.range",
+    "Type": "Float",
+    "Count": "2",
+    "Value": "1.0,8.0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.slowvideo.1080p.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.slowvideo.720p.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.front.slow.video.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.slow.video.zoom.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.tunning.1080p.hfr.fps",
+    "Type": "Int32",
+    "Count": "1",
+    "Value": "120"
+  },
+  {
+    "VendorTag": "com.oplus.tunning.720p.hfr.fps",
+    "Type": "Int32",
+    "Count": "1",
+    "Value": "120"
+  },
+  {
+    "VendorTag": "com.oplus.slow.video.1080p.default.value",
+    "Type": "Int32",
+    "Count": "1",
+    "Value": "120"
+  },
+  {
+    "VendorTag": "com.oplus.slow.video.720p.default.value",
+    "Type": "Int32",
+    "Count": "1",
+    "Value": "120"
+  },
+  {
+    "VendorTag": "com.oplus.feature.macro.mode.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "1"
+  },
+  {
+    "VendorTag": "com.oplus.feature.fast.video.sat.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.hyper.lapse.support",
+    "Type": "Byte",
+    "Count": "1",
+    "Value": "0"
+  },
+  {
+    "VendorTag": "com.oplus.feature.video.4k120fps.max.zoom.list",
+    "Type": "Float",
+    "Count": "4",
+    "Value": "1.0,8.0,8.0,8.0"
   }
 ]

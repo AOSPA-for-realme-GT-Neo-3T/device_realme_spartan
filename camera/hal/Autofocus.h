@@ -117,6 +117,8 @@ class Autofocus {
     bool moving() const { return phase == Phase::Sweep || (phase == Phase::Final && finalMove); }
     bool searching() const { return phase != Phase::Idle; }
     bool hasLens() const { return lens; }
+    // At rest the sharpness is watched 10 times a second.
+    void setFrameRate(double fps) { watchEvery = std::max(2u, static_cast<unsigned>(fps / 10.0 + 0.5)); }
     int code() const { return lensCode; }
     void setLensCode(int c, int64_t nowNs) {
         if (!lens) return;
@@ -133,6 +135,7 @@ class Autofocus {
 
   private:
     enum class Phase { Idle, Wait, Sweep, Final };
+    unsigned watchEvery = 2;
     enum class Kind { Full, Verify };
     // The result of the last search with one AF window.
     struct Memo {
@@ -141,7 +144,7 @@ class Autofocus {
         int code = 0;
         double score = 0.0, level = 0.0, peak = 0.0;
     };
-    static constexpr unsigned kMaxAeWait = 8, kWatchEvery = 2, kMaxExtend = 2;
+    static constexpr unsigned kMaxAeWait = 8, kMaxExtend = 2;
     // A peak is clear when it stands this far above the lowest score seen;
     // a search finds focus when its peak stands kMinRatio above it.
     // A probe sets the climb's direction only when kProbeGain better.
@@ -432,7 +435,7 @@ class Autofocus {
         ref.score = lastScore = s;
         ref.level = lastLevel = level;
         ref.peak = found ? peakScore : 0.0;
-        watchSkip = kWatchEvery;
+        watchSkip = watchEvery;
         unsettled = false;
         changed = calm = back = 0;
         if (afMode == kModeAuto || lockPending) {
@@ -458,7 +461,7 @@ class Autofocus {
             --watchSkip;
             return;
         }
-        watchSkip = kWatchEvery;
+        watchSkip = watchEvery;
         double s = 0.0, level = 0.0;
         measure(s, level);
         if (aeSearching) {

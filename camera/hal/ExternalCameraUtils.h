@@ -17,6 +17,7 @@
 #ifndef HARDWARE_INTERFACES_CAMERA_DEVICE_DEFAULT_EXTERNALCAMERAUTILS_H_
 #define HARDWARE_INTERFACES_CAMERA_DEVICE_DEFAULT_EXTERNALCAMERAUTILS_H_
 
+#include "HwIsp.h"
 #include <CameraMetadata.h>
 #include <HandleImporter.h>
 #include <aidl/android/hardware/camera/common/Status.h>
@@ -167,6 +168,8 @@ class V4L2Frame : public Frame {
     int map(uint8_t** data, size_t* dataSize);
     int unmap();
     int fd() const { return mFd; }  // of the video node the buffer belongs to
+    // Uses the buffer's lasting mapping, which hold keeps, in place of an own one.
+    void useMapping(const uint8_t* data, std::shared_ptr<const void> hold);
 
   private:
     std::mutex mLock;
@@ -175,6 +178,7 @@ class V4L2Frame : public Frame {
     const uint64_t mOffset;  // used for mmap
     uint8_t* mData = nullptr;
     bool mMapped = false;
+    std::shared_ptr<const void> mHold;
 };
 
 // A RAII class representing a CPU allocated YUV frame used as intermediate buffers
@@ -218,6 +222,9 @@ struct HalStreamBuffer {
     buffer_handle_t* bufPtr;
     int acquireFence;
     bool fenceTimeout;
+    bool skipped = false;  // goes back without a picture
+    bool held = false;     // came with the frame, not on request
+    bool direct = false;   // and the hardware's picture of the frame is in it as it has to be
 };
 
 // AF result of one request: ANDROID_CONTROL_AF_STATE_*, ANDROID_LENS_STATE_*
@@ -258,6 +265,10 @@ struct HalRequest {
     nsecs_t shutterTs;
     bool isLogicalRear = false;
     int activeSensor = 0;
+    bool middle = false;  // shows the sensor's middle pixels only
+    // The frame has pictures of the hardware's; hwFits: they can show the zoom asked for.
+    std::shared_ptr<camss::HwIsp> hw;
+    bool hwFits = false, hwReady = false, hwLimited = false;
     std::vector<HalStreamBuffer> buffers;
 };
 
@@ -335,6 +346,8 @@ struct OutputThreadInterface {
     // The camera's frame is read: hands its buffer back to the sensor ahead of the result.
     virtual void returnFrame(const std::shared_ptr<HalRequest>&) {}
 
+    // No request has come for a while.
+    virtual void idle() {}
     virtual ssize_t getJpegBufferSize(int32_t width, int32_t height) const = 0;
 };
 

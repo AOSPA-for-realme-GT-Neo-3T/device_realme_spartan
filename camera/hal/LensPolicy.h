@@ -11,6 +11,30 @@ constexpr float kUltrawideZoom = 0.6f;
 // Up to here the ultrawide stands in for the main camera, zoomed digitally.
 constexpr float kUltrawideMaxZoom = 2.4f;
 
+// The two rear lenses on each other, measured on a ceiling some metres away: the main camera's
+// picture is this share of the ultrawide's, and its middle lies beside the ultrawide's by these
+// shares of the frame's width.
+constexpr float kMainInUltrawide = 0.614f, kMainOffX = -0.0090f, kMainOffY = -0.0225f;
+
+// The part of a sensor's frame that shows a zoom ratio: 1 / zoom of it, beside the middle by
+// offX and offY of the frame's width.
+struct View {
+    float zoom = 1.0f, offX = 0.0f, offY = 0.0f;
+};
+// The ultrawide shows all of its frame at 0.6x and at 1x what the main camera does, so that
+// nothing jumps when the lens changes.
+inline View ultrawideView(float ratio) {
+    const float at1x = 1.0f / kMainInUltrawide;
+    if (ratio >= 1.0f) return {std::min(at1x * ratio, at1x * kUltrawideMaxZoom), kMainOffX, kMainOffY};
+    const float whole = std::log(kUltrawideZoom), z = std::log(std::max(ratio, kUltrawideZoom));
+    View v;
+    v.zoom = std::exp(std::log(at1x) * (1.0f - z / whole));
+    const float share = (v.zoom - 1.0f) / (at1x - 1.0f);
+    v.offX = share * kMainOffX;
+    v.offY = share * kMainOffY;
+    return v;
+}
+
 // Which rear sensor shows a request, and when the other one streams along
 // unseen (stand-by). With it running, a lens change only changes which frames
 // are shown; else the sensor in use goes on, zoomed, until the other delivers

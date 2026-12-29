@@ -243,10 +243,11 @@ void ExternalCameraDevice::initSupportedFormatsLocked(int) {
     auto add = [&](int w, int h) {
         // A little more than the frame has is fine, as for the 2400 of the screen.
         if (w * 20 > static_cast<int>(m.width/2) * 21 || h > static_cast<int>(m.height/2)) return;
-        // 60 frames a second only of the main sensor's 16:9 middle.
+        // 60 and 120 frames a second only of the main sensor's 16:9 middle.
         const bool fast = mCfg.cameraIdOffset == camss::kMain && w * 9 == h * 16 && w <= 1920;
         mSupportedFormats.push_back({w, h, m.fourcc, {{1, 30}}});
         if (fast) mSupportedFormats.back().frameRates.push_back({1, 60});
+        if (fast && w >= 1280) mSupportedFormats.back().frameRates.push_back({1, 120});
     };
     add(320,240);
     add(640,360);
@@ -908,7 +909,9 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
             minFrameDurations.push_back(format);
             minFrameDurations.push_back(supportedFormat.width);
             minFrameDurations.push_back(supportedFormat.height);
-            minFrameDurations.push_back(minFrameDuration);
+            minFrameDurations.push_back(format == HAL_PIXEL_FORMAT_BLOB
+                                                ? std::max<int64_t>(minFrameDuration, 1000000000LL / 30)
+                                                : minFrameDuration);
         }
 
         // The stall duration is 0 for non-jpeg formats. For JPEG format, stall
@@ -980,8 +983,11 @@ status_t ExternalCameraDevice::calculateMinFps(
     for (const auto& framerate : framerates) {
         // Keep the preview range. Aperture also needs an exact range to
         // select the nominal rate of our fixed CAMSS mode for recording.
-        fpsRanges.push_back(framerate / 2);
-        fpsRanges.push_back(framerate);
+        // Above 30 only the exact one: those modes see less light, and an app has to ask for them.
+        if (framerate <= 30) {
+            fpsRanges.push_back(framerate / 2);
+            fpsRanges.push_back(framerate);
+        }
         fpsRanges.push_back(framerate);
         fpsRanges.push_back(framerate);
     }

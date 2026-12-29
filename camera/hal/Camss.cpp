@@ -47,10 +47,14 @@ const Mode& mode(int id) {
     // Rows 434 to 3033 of the main mode, over a faster link.
     static const Mode fast{"ov64b ", "msm_csiphy2", 4624,2600,5792,
         MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_RGGB,64};
+    // The same rows and columns, 2x2 pixels of a colour in one.
+    static const Mode high{"ov64b ", "msm_csiphy2", 2304,1296,2880,
+        MEDIA_BUS_FMT_SBGGR10_1X10,V4L2_PIX_FMT_SBGGR10P,RAW10_RGGB,64};
     switch (id) {
     case 1: return imx;
     case kMain: return main;
     case kFastMain: return fast;
+    case kHighMain: return high;
     case 3: return macro;
     default: return hi;
     }
@@ -90,7 +94,8 @@ static inline int greenBox(const uint8_t* raw, unsigned stride, unsigned x, unsi
 // sigma^2/4 of noise, so dx^2 + dy^2 carries sigma^2 = E[n^2]/4: without
 // removing it a dim, grainy frame scores nearly as high out of focus as in
 // focus. meanOut is the mean green level.
-static void focusMetric(const uint8_t* raw, size_t len, const Mode& m, const int win[4],
+// coarse: fewer samples, enough to notice a change.
+static void focusMetric(const uint8_t* raw, size_t len, const Mode& m, const int win[4], bool coarse,
                         double& scoreOut, double& meanOut) {
     scoreOut = 0.0;
     meanOut = m.black;
@@ -100,7 +105,7 @@ static void focusMetric(const uint8_t* raw, size_t len, const Mode& m, const int
     const unsigned x1 = std::min(static_cast<unsigned>(std::max(win[2], 0)), m.width);
     const unsigned y1 = std::min(static_cast<unsigned>(std::max(win[3], 0)), m.height);
     // A tapped region is small: sample it more densely.
-    const unsigned step = x1 > x0 && x1 - x0 < 1200 ? 4u : 6u;
+    const unsigned step = (x1 > x0 && x1 - x0 < 1200 ? 4u : 6u) + (coarse ? 2u : 0u);
     const raw10_bayer order = raw10_order(m.pattern);
     const unsigned gx = (order == RAW10_GBRG || order == RAW10_GRBG) ? 0u : 1u;
     double energy = 0.0, noise = 0.0, sum = 0.0;
@@ -128,17 +133,23 @@ static void focusMetric(const uint8_t* raw, size_t len, const Mode& m, const int
 }
 
 bool Graph::discover(int id, int pipe) {
+    // With the driver's pixel path every buffer can hold the hardware's pictures too.
+    return discover(id, pipe, true) || discover(id, pipe, false);
+}
+
+bool Graph::discover(int id, int pipe, bool pixels) {
     const Mode& m = mode(id);
     const std::string n = std::to_string(pipe);
-    const std::string csid = "msm_csid" + n, rdi = "msm_vfe" + n + "_rdi0",
-                      out = "msm_vfe" + n + "_video0";
+    const std::string csid = "msm_csid" + n,
+                      rdi = "msm_vfe" + n + (pixels ? "_pix" : "_rdi0"),
+                      out = "msm_vfe" + n + (pixels ? "_video3" : "_video0");
     const char *names[] = {m.sensor, m.phy, csid.c_str(), rdi.c_str(), out.c_str()};
     for (int i=0; i<8; ++i) {
         media = "/dev/media" + std::to_string(i);
         unique_fd dev(open(media.c_str(), O_RDONLY | O_CLOEXEC));
         media_device_info info{};
         if (dev.get()<0 || ioctl(dev.get(), MEDIA_IOC_DEVICE_INFO, &info) ||
-            strcmp(info.driver,"qcom-camss")) continue;
+            strncmp(info.driver,"qcom-camss",10)) continue;
         entities = {};
         media_entity_desc e{};
         for (;;) {
@@ -290,12 +301,13 @@ AfReport Route::process(const AfControl& ctl, const uint8_t* data, size_t len, i
     uint64_t key = 0;
     for (int i = 0; i < 4; ++i)
         key |= uint64_t{static_cast<uint16_t>(ctl.region ? ctl.request[i] : win[i])} << (16 * i);
+    af.setFrameRate(sensorFps(live ? sensorId : activeSensorId));
     const uint8_t mode0 = af.mode(), state0 = af.state();
     const int code = af.step(ctl.mode, ctl.trigger, key, usable ? frameNs : 0, monoNs(),
             settleNs(m), !sensorCtl.manualExposure && exposure.state() == OmniExposure::State::Searching,
             [&](double& score, double& level) {
                 double mean = 0.0;
-                focusMetric(data, len, m, win, score, mean);
+                focusMetric(data, len, m, win, !af.searching(), score, mean);
                 level = std::max(0.0, mean - m.black);
             });
     if (sensorCtl.manualFocus && ctl.mode == Autofocus::kModeOff &&
@@ -486,7 +498,7 @@ bool Route::start(int id, int video, int usePipe) {
             // The frame length first: it limits the exposure.
             const auto timing = OmniExposure::timingForSensor(id);
             int blank = timing.defaultVts - static_cast<int>(m.height);
-            if (isMain(id) && !control(sub.get(), V4L2_CID_VBLANK, blank, true) && id == kFastMain)
+            if (isMain(id) && !control(sub.get(), V4L2_CID_VBLANK, blank, true) && id != kMain)
                 return fail("frame length");
             const auto limits = OmniExposure::limitsForSensor(id);
             int lines = limits.startLines, gain = limits.startGain;
@@ -588,10 +600,28 @@ int dequeue(int fd, v4l2_buffer *buf) {
     return TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_DQBUF, buf));
 }
 
-int stopQueue(int fd, std::vector<unique_fd>* dmabufs) {
+bool Preview::follow(unsigned fourcc, const uint8_t* raw, size_t len, unsigned w, unsigned h,
+                     int edgeMode, int nrMode, const WhiteControl& white, raw10_isp* isp) {
+    for (int id = 0; id < kSensorModes; ++id) {
+        const Mode& m = mode(id);
+        if (fourcc != m.fourcc || w != m.width || h != m.height || len != m.stride * m.height) continue;
+        setLight(id, white);
+        // At rest five times a second: no other work on the RAW frame hides it here.
+        if ((measureNow(white) || frame - measured >= static_cast<unsigned>(sensorFps(id) / 5.0)) &&
+            !measure(m, id, raw, len, white))
+            return false;
+        ++frame;
+        *isp = tuning(m, id, edgeMode, nrMode);
+        return true;
+    }
+    return false;
+}
+
+int stopQueue(int fd, std::vector<unique_fd>* dmabufs, HwIsp* hw) {
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     int error = 0;
     if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_STREAMOFF, &type)) < 0) error = -errno;
+    hw->release();
     // The GPU's imports and the dma-bufs go before the buffers are freed.
     for (const auto& b : *dmabufs)
         if (b.get() >= 0) GpuIsp::instance().releaseImport(b.get());
@@ -603,13 +633,18 @@ int stopQueue(int fd, std::vector<unique_fd>* dmabufs) {
     return error;
 }
 
-int startQueue(int fd, const Mode& m, unsigned buffers, std::vector<unique_fd>* dmabufs) {
+int startQueue(int fd, int id, unsigned buffers, std::vector<unique_fd>* dmabufs, HwIsp* hw,
+               const HwIsp::Plan& plan) {
     dmabufs->clear();
+    const Mode& m = mode(id);
+    const bool node = HwIsp::isNode(fd);
     v4l2_format fmt{};
-    if (!format(fd, m, &fmt)) return -EINVAL;
+    if (node ? hw->configure(fd, m.width, m.height, m.stride, m.black, isMain(id), plan) != 0
+             : !format(fd, m, &fmt))
+        return -EINVAL;
     const auto fail = [&](const char* what, int error) {
         ALOGE("%s%s failed: %s", m.sensor, what, strerror(error));
-        stopQueue(fd, dmabufs);
+        stopQueue(fd, dmabufs, hw);
         return -error;
     };
     v4l2_requestbuffers req{};
@@ -619,11 +654,13 @@ int startQueue(int fd, const Mode& m, unsigned buffers, std::vector<unique_fd>* 
     if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_REQBUFS, &req)) < 0) return fail("REQBUFS", errno);
     if (req.count < buffers) return fail("REQBUFS", ENOMEM);
     for (unsigned i = 0; i < req.count; ++i) {
-        Buffer buffer(i);
+        Buffer buffer(i, node);
         if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYBUF, &buffer)) < 0) return fail("QUERYBUF", errno);
+        if (node) hw->map(fd, buffer);
         v4l2_exportbuffer out{};
         out.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         out.index = i;
+        out.plane = node ? HwIsp::kRaw : 0;
         out.flags = O_RDWR | O_CLOEXEC;
         dmabufs->emplace_back(TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_EXPBUF, &out)) < 0 ? -1 : out.fd);
         if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QBUF, &buffer)) < 0) return fail("QBUF", errno);
@@ -686,6 +723,7 @@ static void setFilters(int id, float noise, int edgeMode, int nrMode, raw10_isp&
     switch (id) {
     case 1: sharpen = 24; break;               // IMX471 front
     case kFastMain:
+    case kHighMain:
     case kMain: sharpen = 48; break;           // OV64B main
     case 3: thresh = 16; break;                // OV02B10 macro
     default: thresh = 14; break;               // HI846 ultrawide
@@ -721,7 +759,7 @@ void Preview::setLight(int id, const WhiteControl& wc) {
 // Every frame while the brightness is on the move, else every other one.
 bool Preview::measureDue(int id, const WhiteControl& wc) const {
     // At rest 15 times a second.
-    return measureNow(wc) || frame - measured >= (sensorFps(id) > 45 ? 4u : 2u);
+    return measureNow(wc) || frame - measured >= static_cast<unsigned>(sensorFps(id) / 15.0);
 }
 
 // Whether this frame itself needs its own statistics. At rest they may come a frame late.
@@ -751,24 +789,28 @@ bool Preview::statistics(const Mode& m, int id, const uint8_t* raw, size_t len,
 void Preview::makeShading(const Mode& m, int id, float strength) {
     raw10_make_shading(raw10_calibration(id), light.mired, strength, &shading);
     const unsigned all = mode(kMain).height;
-    if (id == kFastMain) raw10_crop_shading(&shading, (all - m.height) / 2, m.height, all);
+    const unsigned rows = id == kHighMain ? 2 * m.height : m.height;
+    if (rows != all && isMain(id)) raw10_crop_shading(&shading, (all - rows) / 2, rows, all);
 }
 
 // at: the number of the frame that the statistics are of.
 void Preview::look(const Mode& m, int id, const raw10_stats& s, const WhiteControl& wc, unsigned at) {
     const raw10_cal* cal = raw10_calibration(id);
-    const float steps = at > measured ? static_cast<float>(at - measured) : 1.0f;
+    // After a rest a change starts gently: then every frame is measured until it is done.
+    const float steps = std::clamp(static_cast<float>(at) - static_cast<float>(measured), 1.0f, 2.0f);
     // The share of a change that is taken on, for a time constant in frames.
     const auto share = [&](float frames) {
         return !frame ? 1.0f : 1.0f - std::exp(-steps / frames);
     };
     const float a = frame && frame < 3 ? 0.5f : share(10.0f);
+    bool whiteMoves = false;
     // Without enough grey in view, or locked, the white balance stays.
     if (s.white_found && wc.automatic() && (!wc.lock || !lightKnown)) {
         const float dm = s.white.mired - light.mired, dt = s.white.tint - light.tint;
         if (!frame || std::fabs(dm) > 3.0f || std::fabs(dt) > 0.01f) {
             light.mired += a * dm;
             light.tint += a * dt;
+            whiteMoves = (1.0f - a) * std::fabs(dm) > 8.0f || (1.0f - a) * std::fabs(dt) > 0.03f;
         }
         lightKnown = true;
     }
@@ -792,11 +834,12 @@ void Preview::look(const Mode& m, int id, const raw10_stats& s, const WhiteContr
     const float size = std::fabs(change);
     const float part = share(size > 0.7f ? 2.0f : size > 0.25f ? 3.0f : 4.0f);
     whiteLevel = std::clamp(from * std::exp(part * change), 64.0f, 959.0f);
-    moving = size * (1.0f - part) > 0.04f;
+    moving = size * (1.0f - part) > 0.03f || whiteMoves;
     madeNs = wc.madeNs;
     evComp = wc.evComp;
     manual = wc.manual;
     measured = at;
+    if (s.noise_level > 0.0f) rawNoise = {std::max(s.noise, 0.2f), s.noise_level};
     // The noise is the sensor's own.
     noise += (newSensor ? 1.0f : share(6.0f)) * (raw10_noise_codes(&s, whiteLevel) - noise);
     newSensor = false;
@@ -1204,11 +1247,12 @@ int checkGpu() {
             if (rfg || rfc || fdiffer) failed = 1;
 
             // A 4K recording: the 16:9 part of the frame as NV12, the
-            // viewfinder's picture made from that, a crop without scaling, and
-            // the viewfinder's picture straight from the frame.
+            // viewfinder's picture made from that, a crop without scaling, the
+            // viewfinder's picture straight from the frame, and the same in full
+            // range with the limited one made from it.
             const int fw = static_cast<int>(m.width), fh = static_cast<int>(m.height);
             const int vh = fw * 9 / 32 * 2, sw = std::min(fw, 3840), sh = sw * 9 / 32 * 2;
-            GpuOutput vo[4];
+            GpuOutput vo[6];
             vo[0].cropY = (fh - vh) / 4 * 2;
             vo[0].cropW = fw;
             vo[0].cropH = vh;
@@ -1228,6 +1272,12 @@ int checkGpu() {
             vo[3].nv12 = false;
             vo[3].width = 1920;
             vo[3].height = 1080;
+            vo[4] = vo[3];
+            vo[4].limited = false;
+            vo[5].cropW = vo[5].width = 1920;
+            vo[5].cropH = vo[5].height = 1080;
+            vo[5].limited = true;
+            vo[5].from = 4;
             size_t vdiffer = 0, vbad = 0;
             GpuIsp::Timing vt[3];
             for (int i = 0; i < 5; ++i) {
@@ -1239,8 +1289,14 @@ int checkGpu() {
                         m.fourcc, raw, len, m.width, m.height, i ? nullptr : fa.data(), m.width,
                         i ? nullptr : fa.data() + fys, i ? nullptr : fa.data() + fys + fcs,
                         m.width / 2, 1, 1, {}, buf.get(), true, i ? first : nullptr,
-                        !i ? 0 : i == 1 ? 4 : i == 3 ? 1 : 2, !i);
+                        !i ? 0 : i == 1 ? 6 : i == 3 ? 1 : 2, !i);
                 vt[i > 2 ? i - 2 : 0] = g.takeTiming();
+                for (int y = 0; i == 1 && !rg && y < 1080; ++y) {
+                    vbad += memcmp(vo[3].y + y * vo[3].yStride, vo[5].y + y * vo[5].yStride, 1920) != 0;
+                    if (y % 2) continue;
+                    vbad += memcmp(vo[3].cb + y / 2 * vo[3].cStride, vo[5].cb + y / 2 * vo[5].cStride, 960) != 0;
+                    vbad += memcmp(vo[3].cr + y / 2 * vo[3].cStride, vo[5].cr + y / 2 * vo[5].cStride, 960) != 0;
+                }
                 const int rc = i > 1 ? 0 : onCpu.convertFull(
                         m.fourcc, raw, len, m.width, m.height, fb.data(), m.width,
                         fb.data() + fys, fb.data() + fys + fcs, m.width / 2, 1, 1, {}, -1, true);
@@ -1336,6 +1392,12 @@ int Preview::convertFull(unsigned fourcc, const uint8_t *raw, size_t len, unsign
         gf.copyOut = copyOut;
         const bool made = GpuIsp::instance().convertFull(gf);
         if (beside.valid() && beside.get()) look(m, selectedId, stats, white, frame - 1);
+        if (made && video && frame % kGpuLogEvery == 0) {
+            const GpuIsp::Timing t = GpuIsp::instance().takeTiming();
+            if (t.frames)
+                ALOGI("GPU video %ux%u: %.1f ms a frame (GPU %.1f), noise %.1f", w, h,
+                      t.totalMs / t.frames, t.gpuMs / t.frames, noise);
+        }
         if (made) return 0;
         isp = tuning(m, selectedId, edgeMode, nrMode);
         isp.video = video;

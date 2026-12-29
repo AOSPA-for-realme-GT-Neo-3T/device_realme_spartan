@@ -250,6 +250,12 @@ V4L2Frame::~V4L2Frame() {
     unmap();
 }
 
+void V4L2Frame::useMapping(const uint8_t* data, std::shared_ptr<const void> hold) {
+    std::lock_guard<std::mutex> lk(mLock);
+    mData = const_cast<uint8_t*>(data);  // only read, as an own mapping
+    mHold = std::move(hold);
+}
+
 int V4L2Frame::getData(uint8_t** outData, size_t* dataSize) {
     return map(outData, dataSize);
 }
@@ -262,7 +268,7 @@ int V4L2Frame::map(uint8_t** data, size_t* dataSize) {
     }
 
     std::lock_guard<std::mutex> lk(mLock);
-    if (!mMapped) {
+    if (!mMapped && !mHold) {
         void* addr = mmap(nullptr, mDataSize, PROT_READ, MAP_SHARED, mFd, mOffset);
         if (addr == MAP_FAILED) {
             ALOGE("%s: V4L2 buffer map failed: %s", __FUNCTION__, strerror(errno));

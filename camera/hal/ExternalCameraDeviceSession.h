@@ -17,6 +17,8 @@
 #ifndef HARDWARE_INTERFACES_CAMERA_DEVICE_DEFAULT_EXTERNALCAMERADEVICESESSION_H_
 #define HARDWARE_INTERFACES_CAMERA_DEVICE_DEFAULT_EXTERNALCAMERADEVICESESSION_H_
 
+#include <array>
+#include "DirectBuffers.h"
 #include <ExternalCameraUtils.h>
 #include <SimpleThread.h>
 #include <aidl/android/hardware/camera/common/Status.h>
@@ -136,14 +138,18 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         BufferRequestThread(std::weak_ptr<OutputThreadInterface> parent,
                             std::shared_ptr<ICameraDeviceCallback> callbacks);
 
-        int requestBufferStart(const std::vector<HalStreamBuffer>&);
+        // more: so many buffers beside the one for the request, by stream.
+        int requestBufferStart(const std::vector<HalStreamBuffer>&, std::map<int, int> more = {});
         int waitForBufferRequestDone(
-                /*out*/ std::vector<HalStreamBuffer>*);
+                /*out*/ std::vector<HalStreamBuffer>*, /*out*/ std::vector<HalStreamBuffer>* more);
 
         bool threadLoop() override;
 
       private:
         void waitForNextRequest();
+        int importOne(const std::shared_ptr<OutputThreadInterface>& parent,
+                      const ::aidl::android::hardware::camera::device::StreamBuffer& from,
+                      HalStreamBuffer* to);
 
         const std::weak_ptr<OutputThreadInterface> mParent;
         const std::shared_ptr<ICameraDeviceCallback> mCallbacks;
@@ -152,7 +158,8 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         bool mRequestingBuffer = false;
 
         std::vector<HalStreamBuffer> mBufferReqs;
-        std::vector<HalStreamBuffer> mPendingReturnBufferReqs;
+        std::vector<HalStreamBuffer> mPendingReturnBufferReqs, mMoreBuffers;
+        std::map<int, int> mMore;
         // mHalBufferReqs is not under mLock protection during the HIDL transaction
         std::vector<BufferRequest> mHalBufferReqs;
 
@@ -179,6 +186,10 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         // Smallest and largest preview frame of the sensors the camera switches
         // between; set before allocateIntermediateBuffers() too.
         Size minPreview{0, 0}, maxPreview{0, 0};
+        // Set before the first request: the session's.
+        DirectBuffers* direct = nullptr;  // two
+        // The hardware's pictures are good enough without a pass over them.
+        bool bright() const { return mBright; }
 
         Status allocateIntermediateBuffers(const Size& v4lSize, const Size& thumbSize,
                                            const std::vector<Stream>& streams,
@@ -216,9 +227,26 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         struct Finished {
             std::shared_ptr<HalRequest> req;
             std::vector<camss::GpuOutput> outputs;
+            bool hardware = false;  // the outputs are in the frame's buffer
         };
         void finishLoop();
         void finish(Finished& f);
+        // All pictures of the request are among the hardware's.
+        static bool hardwareOutputs(const HalRequest& req, std::vector<camss::GpuOutput>* out);
+        bool copyPicture(HalStreamBuffer& halBuf, const camss::GpuOutput& from);
+        // For the finisher's thread only.
+        struct OutputLayout {
+            size_t yStride = 0, cStride = 0, cb = 0, cr = 0, step = 0;
+            size_t size = 0;  // 0: use gralloc
+        };
+        struct Mapped {
+            uint8_t* data = nullptr;
+            size_t size = 0;
+        };
+        std::map<int, OutputLayout> mOutputLayouts;
+        std::map<std::pair<int, int64_t>, Mapped> mOutputMaps;
+        std::pair<int, android_ycbcr> mapOutput(const HalStreamBuffer& b);
+        void unmapOutputs();
         // Until at most this many requests are at the second thread.
         void waitForFinisher(size_t left);
         std::thread mFinisher;
@@ -296,7 +324,14 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         // Full-size JPEG scaled up from a zoomed crop of mFullFrame (allocated on first use).
         std::shared_ptr<AllocatedFrame> mZoomFrame;
         // Digital zoom of the request being output (1 = none).
+        bool mSkipViewfinder = false;  // for the current frame of a 120 fps stream
+        bool mMiddle = false;  // of the current frame, see HalRequest
+        unsigned mHardwareFrames = 0, mGpuFrames = 0;
+        std::array<unsigned, 5> mGpuReasons{};
+        unsigned mDirectFrames = 0;
+        std::atomic<bool> mBright{false};
         float mZoom = 1.0f;
+        float mOffX = 0.0f, mOffY = 0.0f;  // of the zoomed part's middle, in shares of the frame's width
         YCbCrLayout mYu12FrameLayout;
         YCbCrLayout mYu12ThumbFrameLayout;
         std::vector<uint8_t> mMuteTestPatternFrame;
@@ -427,12 +462,36 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         unique_fd fd;
         int sensor = -1;
         std::vector<unique_fd> dmabufs;
+        std::shared_ptr<camss::HwIsp> hw = std::make_shared<camss::HwIsp>();
         size_t buffers = 0;
         size_t dequeued = 0;  // protected by mV4l2BufferLock, like mNumDequeuedV4l2Buffers
         nsecs_t frameNs = 0;  // when it last delivered a frame
         unsigned steady = 0;  // frames since its exposure changed
     };
     Standby mStandby;
+    // The pictures that the hardware makes of the sensor in use, and what the streams need of them.
+    std::shared_ptr<camss::HwIsp> mHw = std::make_shared<camss::HwIsp>();
+    camss::HwIsp::Plan mHwPlan;
+    camss::HwIsp::Plan hwPlanLocked() const;
+    // Buffers of the streams that the hardware writes straight into, by its pictures.
+    static constexpr size_t kDirectBuffers = 10;
+    DirectBuffers mDirect[2] = {
+            DirectBuffers([this](const DirectBuffers::Buffers& b) { returnUnused(b); }),
+            DirectBuffers([this](const DirectBuffers::Buffers& b) { returnUnused(b); })};
+    std::atomic<bool> mDirectOff{false};  // doesn't work with these buffers
+    std::mutex mDirectLock;
+    bool mDirectLimited[2] = {false, false};  // the range of the streams
+    uint32_t mDirectUv[2] = {0, 0};  // where the colours start in one, 0: not known yet
+    void returnUnused(const DirectBuffers::Buffers& buffers);
+    uint32_t directUv(int picture, const HalStreamBuffer& b);
+    // The buffer has come back from the driver and goes there again: without what it took along.
+    void takeBack(camss::HwIsp* hw, unsigned index);
+    // Before a buffer goes back to the driver. shown: it is of the sensor in use.
+    void placeNext(camss::HwIsp* hw, unsigned index, bool shown);
+    // Gets all of them back from the driver and returns them.
+    void emptyDirectLocked();
+    // Without requests for a while: the camera service counts the buffers held here as work.
+    void idle() override;
     std::atomic<StandbyState> mStandbyState{StandbyState::Off};
     std::atomic<bool> mStandbyFailed{false};
     std::thread mStandbyThread;
