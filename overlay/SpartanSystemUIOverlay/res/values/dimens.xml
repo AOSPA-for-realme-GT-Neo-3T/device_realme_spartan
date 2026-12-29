@@ -14,4 +14,6 @@
          icon, whose upper edge is 302 pixels above the bottom. With the default of 32dp they are
          behind the icon. -->
     <dimen name="keyguard_indication_margin_bottom">102dp</dimen>
+    <!-- The same for the lock screen of PenguinOS, which takes the position of its lower row from here. -->
+    <dimen name="keyguard_affordance_vertical_offset">102dp</dimen>
 </resources>
