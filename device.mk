@@ -101,6 +101,14 @@ PRODUCT_COPY_FILES += \
 PRODUCT_PACKAGES += \
     SpartanBluetoothOverlay
 
+# Battery statistics and standby
+PRODUCT_PACKAGES += \
+    SpartanPowerOverlay
+
+# A Wi-Fi address that stays the same
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/init/init.spartan.wlan-address.sh:$(TARGET_COPY_OUT_VENDOR)/bin/init.spartan.wlan-address.sh
+
 # Dolby Atmos
 $(call inherit-product, $(DEVICE_PATH)/dolby/dolby.mk)
 
@@ -242,7 +250,7 @@ PRODUCT_PACKAGES_DEBUG += \
     v4l2-ctl
 
 PRODUCT_COPY_FILES += \
-    $(foreach f,location.gps telephony.data telephony.messaging sensor.light sensor.proximity,frameworks/native/data/etc/android.hardware.$(f).xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.$(f).xml)
+    $(foreach f,location.gps telephony.data telephony.messaging sensor.light sensor.proximity sensor.gyroscope,frameworks/native/data/etc/android.hardware.$(f).xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.$(f).xml)
 
 # Engineering only. Allow Android to reach IRadioVoice over ModemManager.
 # android.hardware.telephony.ims comes with generic-ims, below.

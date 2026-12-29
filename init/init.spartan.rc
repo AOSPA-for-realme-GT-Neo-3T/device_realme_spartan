@@ -43,6 +43,8 @@ on post-fs-data
     mount tmpfs tmpfs /mnt/vendor/sdx55fw mode=0700,uid=0,gid=0,size=16m
     mkdir /data/vendor/sdx55 0700 root root
     exec_background u:r:vendor_start_remoteproc:s0 root root -- /vendor/bin/sh /vendor/bin/init.spartan.sdx55.sh
+    # ath11k makes up a new Wi-Fi address at every start; give it one that stays, before Android uses Wi-Fi
+    exec_background u:r:vendor_start_remoteproc:s0 root root -- /vendor/bin/sh /vendor/bin/init.spartan.wlan-address.sh
 
 # The power service (user system) gives visible things a minimum speed during a touch or a start
 on boot
@@ -75,3 +77,16 @@ on property:sys.boot_completed=1
     # Turn hard/soft lockups into warm panics so ramoops captures them
     write /proc/sys/kernel/hardlockup_panic 1
     write /proc/sys/kernel/softlockup_panic 1
+    # Charge and temperature of the battery every minute instead of every 6 minutes
+    write /sys/module/bq27xxx_battery/parameters/poll_interval 60
+    # Try smaller packets by itself where the network hides its packet size limit
+    write /proc/sys/net/ipv4/tcp_mtu_probing 1
+    # The hardware watchdog guards the running phone from here on
+    start spartan-watchdogd
+
+# Feeds the hardware watchdog every 10 s; after 30 s without food the phone restarts, also when all cores are stuck.
+# The kernel driver stops it during sleep.
+service spartan-watchdogd /system/bin/watchdogd 10 20
+    user root
+    disabled
+    seclabel u:r:watchdogd:s0
