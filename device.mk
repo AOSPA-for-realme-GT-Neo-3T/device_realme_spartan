@@ -21,7 +21,7 @@ $(call soong_config_set,ufsbsg,ufsframework,bsg)
 TARGET_PREBUILT_KERNEL := $(DEVICE_PATH)/prebuilt/Image
 TARGET_KERNEL_MIXED_MODE := false
 
-# Platform patches (patches/), which a repo sync drops. Stop here rather than build a ROM
+# Platform patches (patches/, applied by vendorsetup.sh) and our forks. Stop here rather than build a ROM
 # that crash-loops (ClatCoordinator, every ROM), has no recovery (minui, AOSPA), whose video
 # codecs fail (v4l2_codec2, every ROM), that needs the GPU for SD video (drm_hwcomposer) or
 # that has no buffers for RAW photos (minigbm).
@@ -37,7 +37,7 @@ SPARTAN_UNPATCHED := $(shell grep -l -e 'ALOGF..context of' -e primary_smart_pla
     external/drm_hwcomposer-upstream/compositor/CompositionPlanner.h \
     external/minigbm-upstream/msm.c)
 ifneq ($(strip $(SPARTAN_UNPATCHED)),)
-$(error Not patched: $(SPARTAN_UNPATCHED). Run $(DEVICE_PATH)/tools/apply-patches.sh)
+$(error Not patched: $(SPARTAN_UNPATCHED). Use our forks (local manifest) and run $(DEVICE_PATH)/tools/apply-patches.sh)
 endif
 
 # SoC (must be set before mainline/qcom-common is inherited)

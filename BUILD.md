@@ -1,7 +1,7 @@
 # realme GT Neo 3T (spartan, model RMX3371) on the ACK android18-7.3 kernel
 
-One device tree for two ROMs, both Android 17: LineageOS 24.0 and AOSPA (Paranoid
-Android) calcite.
+One device tree for three ROMs, all Android 17: LineageOS 24.0, AOSPA (Paranoid Android)
+calcite and PenguinOS celerity, which is based on AOSPA.
 
 ## Where everything lives
 
@@ -10,6 +10,7 @@ Android) calcite.
 | Kernel source | github.com/bibindasb/kernal_sm8250_ack | `calcite` |
 | Device tree (this repo) | AOSPA-for-realme-GT-Neo-3T/device_realme_spartan | `calcite` |
 | Vendor tree | AOSPA-for-realme-GT-Neo-3T/vendor_realme_spartan | `calcite` |
+| Manifest for AOSPA and PenguinOS | AOSPA-for-realme-GT-Neo-3T/local_manifests | `calcite`, `celerity` |
 | Forked upstream repos (our changes on top) | AOSPA-for-realme-GT-Neo-3T/<upstream name> | `calcite` |
 
 The kernel is prebuilt into `prebuilt/` of this tree, so the ROM build does not need the
@@ -26,6 +27,9 @@ Forked upstream repos, with what we changed:
 | external/mainline-hw-deps/libssc | me-cafebabe-aosp-mainline/android_external_libssc | sensor fix |
 | external/mainline-hw-deps/ModemManager | me-cafebabe-aosp-mainline/android_external_ModemManager | QMI/QRTR fixes for the SDX55M |
 | hardware/mainline/mm-radio | me-cafebabe-aosp-mainline/android_hardware_mainline_mm-radio | calls, SMS, SIM (UIM) |
+| external/drm_hwcomposer-upstream | LineageOS/android_external_drm_hwcomposer-upstream | LineageOS's display service, for the mainline display driver. It composed every screen with an SD video (BT.601) on it with the GPU, because the UI is BT.709. The primaries are almost the same, and the kernel converts each video with its own matrix. The second patch switches the panel's high brightness mode with the frame of the fingerprint light, through the kernel's CRTC property `panel_hbm`. |
+| external/v4l2_codec2 | LineageOS/android_external_v4l2_codec2 | LineageOS's Codec2 service for the video block. Apps that read the pictures need the AIDL buffer pool, small input buffers must be allowed, Qualcomm's firmware only decodes HEVC when the headers come with the first picture, and seeking must not mix up old and new buffers. Two patches keep the service alive when an app dies in the middle of a video and when several apps create the first decoder at once. The last four are for recording: H.264 level 5.2, an HEVC encoder, CABAC, and coherent output buffers. |
+| external/minigbm-upstream | LineageOS/android_external_minigbm-upstream | The buffer allocator of the mainline graphics stack. It had no 16-bit single plane buffers for Qualcomm, which RAW photos need. |
 
 Every other repository is the plain ROM. Fixes that are useful to everyone should go
 upstream (LineageOS Gerrit, the cafebabe GitHub org); once merged, point the manifest back
@@ -37,19 +41,12 @@ These change the ROM itself, because nothing in our own repositories can do the 
 
 | Patch | ROM | Why |
 |---|---|---|
-| packages/modules/Connectivity | both | On kernels from 7.2 on, ClatCoordinator aborts system_server (a crash loop) when a BPF pin has a different SELinux context. LineageOS change 494663 by Yumi Yukimura (review.lineageos.org, not merged in lineage-24.0 yet) logs it instead. |
-| bootable/recovery | AOSPA | Its recovery draws with Qualcomm's DRM code, which needs plane properties that only Qualcomm's downstream display driver has. On this kernel recovery and the offline charging screen would crash. The patch puts the AOSP files back. |
-| frameworks/base | AOSPA | Its dim layer for optical fingerprint sensors is removed without a check whether it was ever shown. SystemUI crashed after unlocking with the password. The second patch keeps notifications on the lock screen above the texts, which our overlay places above the fingerprint icon. The third shows the light for the sensor and the dim layer around it in one frame. Before, the whole screen flashed at every touch. |
-| external/drm_hwcomposer-upstream | both | LineageOS's display service, for the mainline display driver. It composed every screen with an SD video (BT.601) on it with the GPU, because the UI is BT.709. The primaries are almost the same, and the kernel converts each video with its own matrix. The second patch switches the panel's high brightness mode with the frame of the fingerprint light, through the kernel's CRTC property `panel_hbm`. |
-| external/v4l2_codec2 | both | LineageOS's Codec2 service for the video block. Apps that read the pictures need the AIDL buffer pool, small input buffers must be allowed, Qualcomm's firmware only decodes HEVC when the headers come with the first picture, and seeking must not mix up old and new buffers. Two patches keep the service alive when an app dies in the middle of a video and when several apps create the first decoder at once. The last four are for recording: H.264 level 5.2, an HEVC encoder, CABAC, and coherent output buffers. |
-| external/minigbm-upstream | both | The buffer allocator of the mainline graphics stack. It had no 16-bit single plane buffers for Qualcomm, which RAW photos need. |
+| packages/modules/Connectivity | LineageOS, AOSPA (PenguinOS has it) | On kernels from 7.2 on, ClatCoordinator aborts system_server (a crash loop) when a BPF pin has a different SELinux context. LineageOS change 494663 by Yumi Yukimura (review.lineageos.org, not merged in lineage-24.0 yet) logs it instead. |
+| bootable/recovery | AOSPA (PenguinOS has a switch for it) | Its recovery draws with Qualcomm's DRM code, which needs plane properties that only Qualcomm's downstream display driver has. On this kernel recovery and the offline charging screen would crash. The patch puts the AOSP files back. |
+| frameworks/base | AOSPA, PenguinOS | Shows the light for the optical fingerprint sensor and the dim layer around it in one frame. Before, the whole screen flashed at every touch. This is code in SystemUI, an overlay can't do it. |
+| frameworks/base | AOSPA | Keeps notifications on the lock screen above the texts, which our overlay places above the fingerprint icon. |
 
-**A `repo sync` drops them.** Apply them again after every sync:
-
-```bash
-device/realme/spartan/tools/apply-patches.sh
-```
-
+A `repo sync` drops them. `vendorsetup.sh` puts them back whenever `build/envsetup.sh` is loaded.
 The build stops with an error when one is missing.
 
 ## Build LineageOS
@@ -61,27 +58,18 @@ mkdir -p .repo/local_manifests
 M=https://raw.githubusercontent.com/AOSPA-for-realme-GT-Neo-3T/device_realme_spartan/calcite/manifest
 curl -fL -o .repo/local_manifests/spartan.xml $M/spartan.xml
 repo sync -c -j8 --no-tags
-device/realme/spartan/tools/apply-patches.sh
 source build/envsetup.sh
 lunch lineage_spartan-cp2a-userdebug
 m
 ```
 
-## Build AOSPA
-
-Two more manifests: one removes Qualcomm repositories that only build with Qualcomm's own
-per-SoC HALs, the other adds the LineageOS IMS stack and video service.
+## Build PenguinOS or AOSPA
 
 ```bash
-mkdir aospa && cd aospa
-repo init -u https://github.com/AOSPA/manifest -b calcite --git-lfs
-mkdir -p .repo/local_manifests
-M=https://raw.githubusercontent.com/AOSPA-for-realme-GT-Neo-3T/device_realme_spartan/calcite/manifest
-curl -fL -o .repo/local_manifests/spartan.xml $M/spartan.xml
-curl -fL -o .repo/local_manifests/spartan_aospa_remove.xml $M/aospa/spartan_aospa_remove.xml
-curl -fL -o .repo/local_manifests/spartan_lineage_hw.xml $M/aospa/spartan_lineage_hw.xml
+mkdir penguin && cd penguin
+repo init -u https://github.com/Project-PenguinOS/manifest -b celerity --git-lfs    # AOSPA: AOSPA/manifest, calcite
+git clone https://github.com/AOSPA-for-realme-GT-Neo-3T/local_manifests -b celerity .repo/local_manifests    # AOSPA: calcite
 repo sync -c -j8 --no-tags
-device/realme/spartan/tools/apply-patches.sh
 source build/envsetup.sh
 lunch aospa_spartan-userdebug
 m otapackage superimage

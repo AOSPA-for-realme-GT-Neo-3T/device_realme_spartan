@@ -28,8 +28,8 @@
   <project path="device/mainline/common" name="LineageOS/android_device_mainline_common" remote="github" revision="lineage-24.0" />
   <project path="kernel/mainline/configs" name="LineageOS/android_kernel_mainline_configs" remote="github" revision="lineage-24.0" />
   <project path="vendor/mainline" name="LineageOS/android_vendor_mainline" remote="github" revision="lineage-24.0" />
-  <project path="external/drm_hwcomposer-upstream" name="LineageOS/android_external_drm_hwcomposer-upstream" remote="github" revision="lineage-24.0" />
-  <project path="external/minigbm-upstream" name="LineageOS/android_external_minigbm-upstream" remote="github" revision="lineage-24.0" />
+  <project path="external/drm_hwcomposer-upstream" name="android_external_drm_hwcomposer-upstream" remote="spartan" revision="calcite" />
+  <project path="external/minigbm-upstream" name="android_external_minigbm-upstream" remote="spartan" revision="calcite" />
   <project path="external/linux-firmware-mainline" name="LineageOS/android_external_linux-firmware-mainline" remote="github" revision="lineage-24.0" clone-depth="1" />
   <project path="external/mesa" name="LineageOS/android_external_mesa" remote="github" revision="lineage-24.0" clone-depth="1" />
   <project path="external/tinyhal" name="LineageOS/android_external_tinyhal" remote="github" revision="lineage-24.0" />
@@ -50,4 +50,9 @@
   <project path="external/mainline-hw-deps/libqrtr-glib" name="android_external_libqrtr-glib" remote="cafebabe" revision="main" />
   <project path="external/mainline-hw-deps/protobuf-c" name="android_external_protobuf-c" remote="cafebabe" revision="master" />
   <project path="external/mainline-hw-deps/dbus" name="android_external_dbus" remote="cafebabe" revision="lineage-24.0" />
+
+  <!-- Video decoding through the V4L2 driver of the video block: our fork instead of the ROM's copy -->
+  <remove-project name="LineageOS/android_external_v4l2_codec2" optional="true" />
+  <remove-project name="platform/external/v4l2_codec2" optional="true" />
+  <project path="external/v4l2_codec2" name="android_external_v4l2_codec2" remote="spartan" revision="calcite" />
 </manifest>
