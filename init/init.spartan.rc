@@ -39,11 +39,11 @@ on post-fs-data
     mkdir /data/vendor/hexagonrpcd/sdsp 0770 system system
     # (hexagonrpcd drops stale overlay state itself at start: temp.json, and a version
     # file without registry groups)
-    mkdir /mnt/vendor/sdx55fw 0700 root root
-    mount tmpfs tmpfs /mnt/vendor/sdx55fw mode=0700,uid=0,gid=0,size=16m
+    mount tmpfs tmpfs /vendor/firmware/qcom/sdx55m mode=0700,uid=0,gid=0,size=16m,rootcontext=u:object_r:vendor_spartan_sdx55fw_file:s0
     mkdir /data/vendor/sdx55 0700 root root
     exec_background u:r:vendor_start_remoteproc:s0 root root -- /vendor/bin/sh /vendor/bin/init.spartan.sdx55.sh
     # ath11k makes up a new Wi-Fi address at every start; give it one that stays, before Android uses Wi-Fi
+    setprop vendor.spartan.wlan.seed ${ro.boot.serialno:-none}
     exec_background u:r:vendor_start_remoteproc:s0 root root -- /vendor/bin/sh /vendor/bin/init.spartan.wlan-address.sh
 
 # The power service (user system) gives visible things a minimum speed during a touch or a start
@@ -74,9 +74,6 @@ on property:sys.boot_completed=1
     # ZRAM (lz4): disable swap read-ahead (random 4 KB faults) and prefer anonymous reclaim
     write /proc/sys/vm/page-cluster 0
     write /proc/sys/vm/swappiness 100
-    # Turn hard/soft lockups into warm panics so ramoops captures them
-    write /proc/sys/kernel/hardlockup_panic 1
-    write /proc/sys/kernel/softlockup_panic 1
     # Charge and temperature of the battery every minute instead of every 6 minutes
     write /sys/module/bq27xxx_battery/parameters/poll_interval 60
     # Try smaller packets by itself where the network hides its packet size limit

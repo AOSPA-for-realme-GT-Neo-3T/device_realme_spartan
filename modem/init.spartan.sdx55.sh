@@ -7,7 +7,7 @@
 #
 # The modem has no flash: the host loads its SBL over MHI BHI (mhi_pci_generic, qcom,flashless
 # in the DT) and then serves every image it asks for over Sahara (mhi_sahara). Both look the
-# images up as qcom/sdx55m/<name>; /vendor/firmware/qcom/sdx55m is a symlink to $FW, which this
+# images up as qcom/sdx55m/<name>; $FW is a RAM disk, which this
 # script fills with:
 #   - symlinks to the firmware images of the modem partition (/vendor/firmware_mnt/image/sdx55m),
 #   - copies of the private per-device inputs (EFS, NV backup, DDR training), the same partitions
@@ -16,7 +16,7 @@
 #     and are never written back to the partitions.
 # Then it loads the two modules and logs every step to the kernel log (tag "sdx55:").
 
-FW=/mnt/vendor/sdx55fw
+FW=/vendor/firmware/qcom/sdx55m
 MOD=/vendor/lib/modules
 PCI=/sys/bus/pci/devices/0002:01:00.0
 STATE=/data/vendor/sdx55/state

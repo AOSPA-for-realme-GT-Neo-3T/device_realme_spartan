@@ -1,0 +1,2 @@
+get_prop(hal_light_default, vendor_light_prop)
+allow hal_light_default vendor_sysfs_backlight:file w_file_perms;

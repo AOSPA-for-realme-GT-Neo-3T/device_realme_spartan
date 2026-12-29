@@ -1,0 +1,5 @@
+# The partition tables, on the disks themselves
+allow hal_bootctl_default sd_device:blk_file rw_file_perms;
+allowxperm hal_bootctl_default sd_device:blk_file ioctl BLKSSZGET;
+allow hal_bootctl_default misc_block_device:blk_file rw_file_perms;
+allow hal_bootctl_default modem_block_device:blk_file getattr;

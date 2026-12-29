@@ -1,0 +1,4 @@
+# The sensor DSP keeps its registry here
+allow vendor_hexagonrpcd vendor_spartan_hexagonrpcd_data_file:dir create_dir_perms;
+allow vendor_hexagonrpcd vendor_spartan_hexagonrpcd_data_file:file create_file_perms;
+r_dir_file(vendor_hexagonrpcd, vendor_persist_engineer_file)

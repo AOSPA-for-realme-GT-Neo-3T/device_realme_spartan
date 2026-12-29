@@ -3,3 +3,13 @@ vendor.spartan.ims.state u:object_r:vendor_spartan_ims_state_prop:s0 exact strin
 vendor.spartan.ims.stop u:object_r:vendor_spartan_ims_state_prop:s0 exact bool
 vendor.spartan.vowifi.hold u:object_r:vendor_spartan_ims_state_prop:s0 exact string
 ro.vendor.spartan.frame_light u:object_r:vendor_spartan_light_prop:s0 exact bool
+
+vendor.fingerprint. u:object_r:vendor_spartan_fingerprint_prop:s0
+persist.vendor.fingerprint. u:object_r:vendor_spartan_fingerprint_prop:s0
+ctl.start$vendor.modemmanager u:object_r:vendor_spartan_ctl_prop:s0
+ctl.stop$vendor.modemmanager u:object_r:vendor_spartan_ctl_prop:s0
+ctl.start$vendor.radio-hal u:object_r:vendor_spartan_ctl_prop:s0
+ctl.stop$vendor.radio-hal u:object_r:vendor_spartan_ctl_prop:s0
+ctl.start$vendor.spartan-imsdcm-auto u:object_r:vendor_spartan_ctl_prop:s0
+ctl.stop$vendor.spartan-imsdcm-auto u:object_r:vendor_spartan_ctl_prop:s0
+vendor.spartan.wlan.seed u:object_r:vendor_spartan_wlan_prop:s0 exact string

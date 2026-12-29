@@ -1,0 +1,7 @@
+allow vendor_init self:capability sys_module;
+allow vendor_init vendor_file:system module_load;
+allow vendor_init vendor_spartan_proc_vm:file w_file_perms;
+allow vendor_init proc_sched:file w_file_perms;
+set_prop(vendor_init, vendor_spartan_light_prop)
+set_prop(vendor_init, vendor_spartan_fingerprint_prop)
+set_prop(vendor_init, vendor_spartan_wlan_prop)

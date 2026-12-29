@@ -10,4 +10,8 @@ allow adsprpcd_file self:filesystem associate;
 allow init adsprpcd_file:filesystem { mount unmount relabelfrom relabelto };
 
 allow vendor_firmware_file self:filesystem associate;
+allow init vendor_firmware_file:dir mounton;
+# RAM disk for the firmware set of the modem, labelled with rootcontext=
+allow init tmpfs:filesystem relabelfrom;
+allow vendor_spartan_sdx55fw_file tmpfs:filesystem associate;
 allow init vendor_firmware_file:filesystem { mount unmount relabelfrom relabelto };

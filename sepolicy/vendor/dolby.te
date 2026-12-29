@@ -14,3 +14,5 @@ hwbinder_use(hal_audio_default)
 allow hal_audio_default vendor_spartan_dolby_hwservice:hwservice_manager find;
 binder_call(hal_audio_default, vendor_spartan_dolby)
 binder_call(vendor_spartan_dolby, hal_audio_default)
+
+get_prop(vendor_spartan_dolby, hwservicemanager_prop)

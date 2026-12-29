@@ -1,0 +1,4 @@
+# qsee-supplicant: seeds the calibration of the fingerprint sensor from the persist partition
+allow tee mnt_vendor_file:dir search;
+r_dir_file(tee, vendor_persist_fingerprint_file)
+allow tee self:capability sys_admin;

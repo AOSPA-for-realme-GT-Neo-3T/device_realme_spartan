@@ -1,0 +1,1 @@
+init.spartan.rc mounts a RAM disk over this folder

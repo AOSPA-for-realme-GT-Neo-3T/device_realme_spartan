@@ -1,0 +1,33 @@
+# init.spartan.sdx55.sh (modem), init.spartan.wlan-address.sh and the common script for the DSPs.
+# init runs them as arguments of the shell.
+allow vendor_start_remoteproc vendor_shell_exec:file { entrypoint rx_file_perms };
+allow vendor_start_remoteproc vendor_toolbox_exec:file rx_file_perms;
+dontaudit vendor_start_remoteproc kernel:system syslog_read;
+dontaudit vendor_start_remoteproc self:capability2 syslog;
+
+# DSPs
+r_dir_file(vendor_start_remoteproc, vendor_sysfs_remoteproc)
+allow vendor_start_remoteproc vendor_sysfs_remoteproc:file w_file_perms;
+
+# Modem: firmware set, state, link
+allow vendor_start_remoteproc block_device:dir search;
+allow vendor_start_remoteproc vendor_spartan_modem_block_device:blk_file r_file_perms;
+r_dir_file(vendor_start_remoteproc, vendor_firmware_file)
+allow vendor_start_remoteproc vendor_spartan_sdx55fw_file:dir rw_dir_perms;
+allow vendor_start_remoteproc vendor_spartan_sdx55fw_file:{ file lnk_file } create_file_perms;
+allow vendor_start_remoteproc vendor_spartan_sdx55_data_file:dir rw_dir_perms;
+allow vendor_start_remoteproc vendor_spartan_sdx55_data_file:file create_file_perms;
+r_dir_file(vendor_start_remoteproc, vendor_spartan_sysfs_modem)
+allow vendor_start_remoteproc vendor_spartan_sysfs_modem:file w_file_perms;
+allow vendor_start_remoteproc vendor_spartan_modem_device:chr_file getattr;
+allow vendor_start_remoteproc device:dir r_dir_perms;
+allow vendor_start_remoteproc self:capability sys_module;
+allow vendor_start_remoteproc vendor_file:system module_load;
+
+# Wi-Fi address, made from the serial number, which init passes on
+vendor_internal_prop(vendor_spartan_wlan_prop)
+get_prop(vendor_start_remoteproc, vendor_spartan_wlan_prop)
+r_dir_file(vendor_start_remoteproc, sysfs_net)
+allow vendor_start_remoteproc self:capability net_admin;
+allow vendor_start_remoteproc self:udp_socket create_socket_perms;
+allowxperm vendor_start_remoteproc self:udp_socket ioctl { SIOCSIFHWADDR SIOCGIFFLAGS SIOCGIFINDEX };

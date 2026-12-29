@@ -340,6 +340,10 @@ int closeDevice(hw_device_t*) {
 }
 
 bool loadLibrary() {
+    // The library needs our libion.so. The linker takes one that is loaded already. (With SELinux
+    // enforcing, init starts services with AT_SECURE, and LD_LIBRARY_PATH is ignored.)
+    if (!dlopen("/vendor/lib64/fingerprint/libion.so", RTLD_NOW | RTLD_GLOBAL))
+        ALOGE("dlopen libion.so: %s", dlerror());
     void* h = dlopen(kLibrary, RTLD_NOW);
     if (!h) {
         ALOGE("dlopen %s: %s", kLibrary, dlerror());

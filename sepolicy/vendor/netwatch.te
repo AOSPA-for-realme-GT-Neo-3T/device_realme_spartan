@@ -5,3 +5,20 @@ init_daemon_domain(vendor_spartan_netwatch)
 allow vendor_spartan_netwatch vendor_shell_exec:file rx_file_perms;
 allow vendor_spartan_netwatch vendor_toolbox_exec:file rx_file_perms;
 wakelock_use(vendor_spartan_netwatch)
+
+allow vendor_spartan_netwatch kmsg_device:chr_file w_file_perms;
+allow vendor_spartan_netwatch proc_uptime:file r_file_perms;
+r_dir_file(vendor_spartan_netwatch, sysfs_net)
+
+# Asks ModemManager with mmcli
+allow vendor_spartan_netwatch vendor_file:file rx_file_perms;
+allow vendor_spartan_netwatch vendor_spartan_dbus_data_file:dir search;
+allow vendor_spartan_netwatch vendor_spartan_dbus_data_file:sock_file write;
+allow vendor_spartan_netwatch vendor_spartan_dbus:unix_stream_socket connectto;
+get_prop(vendor_spartan_netwatch, vendor_spartan_ims_state_prop)
+
+# Restarts these services, then the modem
+vendor_internal_prop(vendor_spartan_ctl_prop)
+set_prop(vendor_spartan_netwatch, vendor_spartan_ctl_prop)
+r_dir_file(vendor_spartan_netwatch, vendor_spartan_sysfs_modem)
+allow vendor_spartan_netwatch vendor_spartan_sysfs_modem:file w_file_perms;

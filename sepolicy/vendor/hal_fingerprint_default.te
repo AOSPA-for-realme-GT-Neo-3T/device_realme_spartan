@@ -1,3 +1,20 @@
 # Whether the light is switched together with the frame
 vendor_internal_prop(vendor_spartan_light_prop)
 get_prop(hal_fingerprint_default, vendor_spartan_light_prop)
+
+# The sensor, the trusted environment, the light under the finger
+allow hal_fingerprint_default vendor_spartan_fingerprint_device:chr_file rw_file_perms;
+allow hal_fingerprint_default tee_device:chr_file rw_file_perms;
+allow hal_fingerprint_default dmabuf_system_heap_device:chr_file r_file_perms;
+allow hal_fingerprint_default self:netlink_socket create_socket_perms_no_ioctl;
+allow hal_fingerprint_default vendor_spartan_sysfs_touch:file rw_file_perms;
+allow hal_fingerprint_default vendor_spartan_proc_touch:dir search;
+allow hal_fingerprint_default vendor_spartan_proc_touch:file rw_file_perms;
+r_dir_file(hal_fingerprint_default, vendor_spartan_sysfs_fingerprint)
+allow hal_fingerprint_default vendor_spartan_sysfs_fingerprint:file w_file_perms;
+vendor_internal_prop(vendor_spartan_fingerprint_prop)
+set_prop(hal_fingerprint_default, vendor_spartan_fingerprint_prop)
+dontaudit hal_fingerprint_default shell_data_file:dir search;
+dontaudit hal_fingerprint_default default_prop:property_service set;
+# /dev/teepriv0: loads its trusted application
+allow hal_fingerprint_default self:capability sys_admin;

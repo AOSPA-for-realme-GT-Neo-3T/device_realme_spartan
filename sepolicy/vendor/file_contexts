@@ -8,7 +8,7 @@
 /(vendor|system/vendor)/bin/init\.spartan\.netwatch\.sh u:object_r:vendor_spartan_netwatch_exec:s0
 /(vendor|system/vendor)/bin/hw/android\.hardware\.gnss-service\.spartan u:object_r:hal_gnss_default_exec:s0
 
-# Fingerprint (SELinux is permissive on this ROM; these give the services their domains)
+# Fingerprint
 /(vendor|system/vendor)/bin/hw/android\.hardware\.biometrics\.fingerprint-service\.spartan u:object_r:hal_fingerprint_default_exec:s0
 /(vendor|system/vendor)/bin/hw/android\.hardware\.light-service\.spartan u:object_r:hal_light_default_exec:s0
 /(vendor|system/vendor)/bin/hw/android\.hardware\.power-service\.spartan u:object_r:hal_power_default_exec:s0
@@ -22,3 +22,24 @@
 # Dolby
 /(vendor|system/vendor)/bin/hw/vendor\.dolby\.hardware\.dms@2\.0-service u:object_r:vendor_spartan_dolby_exec:s0
 /data/vendor/dolby(/.*)?                    u:object_r:vendor_spartan_dolby_data_file:s0
+
+# Partitions
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/boot_[ab]	u:object_r:boot_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/recovery_[ab]	u:object_r:recovery_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/dtbo_[ab]	u:object_r:dtbo_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/(xbl|xbl_config|abl|aop|tz|hyp|devcfg|keymaster|qupfw|cmnlib|cmnlib64|imagefv|multiimgoem|multiimgqti|uefisecapp|featenabler|bluetooth|dsp)_[ab]	u:object_r:bootloader_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/misc	u:object_r:misc_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/frp	u:object_r:frp_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/super	u:object_r:super_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/metadata	u:object_r:metadata_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/userdata	u:object_r:userdata_block_device:s0
+/dev/block/platform/soc@0/1d84000\.ufshc/by-name/(mdm1m9kefs[123c]|mdm1oemnvbktmp|mdmddr)	u:object_r:vendor_spartan_modem_block_device:s0
+
+# Devices
+/dev/jiiov_fp                               u:object_r:vendor_spartan_fingerprint_device:s0
+/dev/oplus_display                          u:object_r:vendor_spartan_fingerprint_device:s0
+/dev/wwan0[a-z]+[0-9]+                      u:object_r:vendor_spartan_modem_device:s0
+
+# Data
+/data/vendor/hexagonrpcd(/.*)?              u:object_r:vendor_spartan_hexagonrpcd_data_file:s0
+/data/vendor/sdx55(/.*)?                    u:object_r:vendor_spartan_sdx55_data_file:s0

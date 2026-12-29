@@ -3,8 +3,8 @@
 # A Wi-Fi address that stays the same: ath11k gets none from this phone and makes up a new one at every start.
 # It is made from the serial number (one way), so every phone has its own and nothing has to be stored.
 T=/vendor/bin/toybox_vendor
-s=$(getprop ro.boot.serialno)
-[ -n "$s" ] || exit 0
+s=$(getprop vendor.spartan.wlan.seed)    # the serial number, which SELinux does not let this script read itself
+[ -n "$s" ] && [ "$s" != none ] || exit 0
 h=$(printf 'spartan-wlan-%s' "$s" | $T sha256sum)
 a=02
 for i in 1 3 5 7 9; do a=$a:$(printf %s "$h" | $T cut -c$i-$((i + 1))); done

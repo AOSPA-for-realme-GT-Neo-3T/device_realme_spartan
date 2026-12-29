@@ -44,8 +44,6 @@ persist.vendor.qcom.bluetooth.soc=hastings
 # Route HFP SCO audio through the AIDL Bluetooth audio module (software datapath).
 bluetooth.sco.managed_by_audio=true
 
-# A computer has to be allowed on the screen before it can use adb, as on a normal phone.
-ro.adb.secure=1
 
 # The name of the chip for apps (the kernel driver that would tell it is a module we don't ship).
 ro.soc.model=SM8250

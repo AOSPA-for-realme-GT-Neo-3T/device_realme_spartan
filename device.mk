@@ -202,7 +202,7 @@ PRODUCT_COPY_FILES += \
 # Modem (external SDX55M on PCIe, flashless): MHI modules + boot script (modem/)
 PRODUCT_PACKAGES += \
     init.spartan.sdx55.sh \
-    spartan_vendor_firmware_qcom_sdx55m_symlink \
+    spartan_vendor_firmware_qcom_sdx55m_mountpoint \
     qrtr-lookup
 
 PRODUCT_COPY_FILES += \
@@ -340,5 +340,11 @@ PRODUCT_VENDOR_PROPERTIES += \
     vendor.sensors.backends=libssc,iio,udfps
 
 # Point MediaProfiles to RMX3371 camera profiles without modifying shared qcom-common.
-PRODUCT_VENDOR_PROPERTIES += \
+# (SELinux does not let vendor set these)
+PRODUCT_PRODUCT_PROPERTIES += \
     media.settings.xml=/vendor/etc/media_profiles_spartan.xml
+
+# A computer has to be allowed on the screen before it can use adb, as on a normal phone.
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.adb.secure=1 \
+    sys.use_memfd=true

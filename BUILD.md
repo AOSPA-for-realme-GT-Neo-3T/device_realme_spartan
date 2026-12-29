@@ -100,6 +100,19 @@ What to know about AOSPA:
   include. `sepolicy/aospa` defines them. When an update brings an "unknown type" error,
   add the type there.
 
+## SELinux
+
+The phone runs with SELinux enforcing. To test with it permissive, `adb shell setenforce 0` lasts until the
+next restart.
+
+- The rules are in `sepolicy/vendor`. A change needs `vendor` and `odm`: `odm` has a compiled copy of all
+  rules, and Android takes that one.
+- When enforcing, init starts services with AT_SECURE. Then the linker ignores `LD_LIBRARY_PATH`, and GLib
+  ignores `DBUS_SYSTEM_BUS_ADDRESS`. So don't rely on `setenv` in an .rc file for these.
+- Vendor services can't run programs of `/system/bin`.
+- The kernel logs 5 denials per second and drops the rest. `adb shell auditctl -r 0` shows them all.
+- Test a new rule by restarting the service, not only by using it.
+
 ## Hardware video
 
 - H.264, HEVC and VP9 are decoded on the video block (kernel driver `iris`, service
