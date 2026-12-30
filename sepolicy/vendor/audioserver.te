@@ -1,0 +1,4 @@
+# It asks for two settings of Qualcomm's audio driver (vendor.audio.enable.proxyrecord and
+# vendor.audio.afe.proxy.enabled), which don't exist here. The answer is the default either way, and
+# Android forbids the access. Hundreds of these per call push real denials out of the log.
+dontaudit audioserver vendor_audio_prop:file r_file_perms;
