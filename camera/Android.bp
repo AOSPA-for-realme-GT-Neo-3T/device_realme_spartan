@@ -1,9 +1,0 @@
-// SPDX-License-Identifier: Apache-2.0
-cc_library_static {
-    name: "libspartan_raw10",
-    vendor: true,
-    srcs: ["raw10.c", "raw10_auto.c", "raw10_cal.c"],
-    export_include_dirs: ["."],
-    shared_libs: ["libm"],
-    cflags: ["-Wall", "-Wextra", "-Werror"],
-}
