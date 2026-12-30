@@ -22,7 +22,9 @@ on post-fs
     insmod /vendor/lib/modules/q6voice-common.ko
     insmod /vendor/lib/modules/q6mvm.ko
     insmod /vendor/lib/modules/q6cvs.ko
-    insmod /vendor/lib/modules/q6cvp.ko
+    # 0x10f70: no processing of the microphone. The default, echo and noise suppression (0x10f71),
+    # sends no voice to the modem without its calibration, and the other side hears nothing.
+    insmod /vendor/lib/modules/q6cvp.ko tx_topology=0x10f70
     insmod /vendor/lib/modules/q6voice.ko
     insmod /vendor/lib/modules/q6voice-dai.ko
     insmod /vendor/lib/modules/mhi_satellite.ko
