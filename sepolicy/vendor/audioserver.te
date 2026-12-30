@@ -1,0 +1,4 @@
+# The audio service reads the audio settings of the vendor (vendor.audio.*). Enforcing blocked it, so
+# it fell back to defaults for the microphone too.
+get_prop(audioserver, vendor_audio_prop)
+get_prop(audioserver, vendor_default_prop)
